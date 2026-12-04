@@ -27,6 +27,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const tls = require('node:tls');
+const zlib = require('node:zlib');
 
 // ---------- .env ----------
 const ROOT = __dirname;
@@ -528,6 +529,147 @@ const MODULES = {
   expenses: crud('expenses', buildExpense)
 };
 
+// ---------- Excel (.xlsx) export ----------
+// A real multi-sheet workbook built with Node built-ins only: an .xlsx is a
+// ZIP of XML parts, and zlib deflates them. Strings are written as inline
+// strings (no sharedStrings part needed); numbers as plain numeric cells.
+// A cell is a raw value (string | number | null) or { v, b: 1 } for bold.
+const xmlEsc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const colName = n => { let s = ''; for (n += 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s; return s; };
+function sheetXml(sheet) {
+  const cols = (sheet.widths || []).map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('');
+  const rowsXml = sheet.rows.map((row, ri) => {
+    const cells = row.map((cell, ci) => {
+      if (cell == null || cell === '') return '';
+      const spec = typeof cell === 'object' ? cell : { v: cell };
+      const ref = colName(ci) + (ri + 1);
+      const style = spec.b ? ' s="1"' : '';
+      if (typeof spec.v === 'number') return `<c r="${ref}"${style}><v>${spec.v}</v></c>`;
+      return `<c r="${ref}"${style} t="inlineStr"><is><t xml:space="preserve">${xmlEsc(spec.v)}</t></is></c>`;
+    }).join('');
+    return `<row r="${ri + 1}">${cells}</row>`;
+  }).join('');
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">${cols ? `<cols>${cols}</cols>` : ''}<sheetData>${rowsXml}</sheetData></worksheet>`;
+}
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1); t[n] = c; }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function zipBuffer(parts) {
+  const chunks = [], central = [];
+  let offset = 0;
+  for (const part of parts) {
+    const name = Buffer.from(part.name, 'utf8');
+    const raw = Buffer.isBuffer(part.data) ? part.data : Buffer.from(part.data, 'utf8');
+    const comp = zlib.deflateRawSync(raw);
+    const crc = crc32(raw);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(8, 8); local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(comp.length, 18); local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    chunks.push(local, name, comp);
+    const cen = Buffer.alloc(46);
+    cen.writeUInt32LE(0x02014b50, 0); cen.writeUInt16LE(20, 4); cen.writeUInt16LE(20, 6);
+    cen.writeUInt16LE(0x0800, 8); cen.writeUInt16LE(8, 10); cen.writeUInt32LE(crc, 16);
+    cen.writeUInt32LE(comp.length, 20); cen.writeUInt32LE(raw.length, 24);
+    cen.writeUInt16LE(name.length, 28); cen.writeUInt32LE(offset, 42);
+    central.push(cen, name);
+    offset += local.length + name.length + comp.length;
+  }
+  const centralSize = central.reduce((s, b) => s + b.length, 0);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(parts.length, 8); end.writeUInt16LE(parts.length, 10);
+  end.writeUInt32LE(centralSize, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...chunks, ...central, end]);
+}
+function buildXlsx(sheets) {
+  const sheetOverrides = sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('');
+  const sheetRels = sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('');
+  const sheetTags = sheets.map((s, i) => `<sheet name="${xmlEsc(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('');
+  const parts = [
+    { name: '[Content_Types].xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${sheetOverrides}<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>` },
+    { name: '_rels/.rels', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>` },
+    { name: 'xl/workbook.xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${sheetTags}</sheets></workbook>` },
+    { name: 'xl/_rels/workbook.xml.rels', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheetRels}<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>` },
+    { name: 'xl/styles.xml', data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>` },
+    ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: sheetXml(s) }))
+  ];
+  return zipBuffer(parts);
+}
+// Assemble the whole ledger into workbook sheets, through the same derived
+// figures the dashboard/report endpoints use (identical for PG + JSON).
+function exportSheets(today) {
+  const byDate = (a, b) => (a.date.localeCompare(b.date)) || (a.createdAt - b.createdAt);
+  const boldRow = cells => cells.map(v => ({ v, b: 1 }));
+  const fin = finishedStats();
+  // all-time totals (same definitions as monthFigures, without the month)
+  const salesAmount = round2(db.sales.reduce((s, x) => s + x.total, 0));
+  const salesPieces = db.sales.reduce((s, x) => s + x.qty, 0);
+  const purchaseTotal = round2(db.purchases.reduce((s, x) => s + x.amount, 0));
+  const expenseTotal = round2(db.expenses.reduce((s, x) => s + x.amount, 0));
+  let cogs = 0;
+  for (const k of SIZE_KEYS) cogs += fin[k].sold * fin[k].avgUnitCostRaw;
+  cogs = round2(cogs);
+  const grossProfit = round2(salesAmount - cogs);
+  const netProfit = round2(grossProfit - expenseTotal);
+  const summaryRows = [
+    [{ v: 'শক্তির বাজার — হিসাব সারাংশ', b: 1 }],
+    ['তৈরির তারিখ', today],
+    [],
+    boldRow(['সার্বিক হিসাব (সব সময়)']),
+    ['মোট কেনা (৳)', purchaseTotal],
+    ['মোট বিক্রি (৳)', salesAmount],
+    ['মোট বিক্রি (পিস)', salesPieces],
+    ['বিক্রিত প্যাকের কস্টিং (৳)', cogs],
+    ['মোট লাভ, কস্টিং বাদে (৳)', grossProfit],
+    ['মোট অন্যান্য খরচ (৳)', expenseTotal],
+    ['নিট লাভ (৳)', netProfit],
+    ['ক্যাশ ব্যালান্স — বিক্রি − কেনা − খরচ (৳)', round2(salesAmount - purchaseTotal - expenseTotal)],
+    ['বাকি পড়ে আছে (৳)', round2(db.sales.filter(x => x.payment === 'due').reduce((s, x) => s + x.total, 0))],
+    [],
+    boldRow(['প্যাক অনুযায়ী হিসাব ও বর্তমান স্টক']),
+    boldRow(['প্যাক', 'দাম (৳/পিস)', 'মোট প্রোডাকশন (পিস)', 'মোট বিক্রি (পিস)', 'বর্তমান স্টক (পিস)', 'গড় কস্টিং (৳/পিস)', 'মোট বিক্রির টাকা (৳)', 'এই প্যাকের লাভ (৳)'])
+  ];
+  for (const k of SIZE_KEYS) {
+    const soldAmount = round2(db.sales.filter(x => x.size === k).reduce((s, x) => s + x.total, 0));
+    const packCogs = round2(fin[k].sold * fin[k].avgUnitCostRaw);
+    summaryRows.push([SIZES[k].label, SIZES[k].price, fin[k].produced, fin[k].sold, fin[k].stock, fin[k].avgUnitCost, soldAmount, round2(soldAmount - packCogs)]);
+  }
+  summaryRows.push([], boldRow(['কাঁচামাল ও প্যাকেজিং স্টক']), boldRow(['আইটেম', 'মোট কেনা', 'প্রোডাকশনে ব্যবহৃত', 'বর্তমান স্টক', 'একক', 'গড় দর (৳)', 'মোট কেনার টাকা (৳)']));
+  for (const r of rawStockList()) summaryRows.push([r.item, r.purchasedQty, roundQty(r.purchasedQty - r.balance), r.balance, r.unit, r.avgRate, r.totalAmount]);
+
+  const rawMap = rawStockMap(null);
+  const usageText = pr => (pr.usage || []).map(u => {
+    const unit = rawMap[u.item] && rawMap[u.item].unit ? ' ' + rawMap[u.item].unit : '';
+    return `${u.item} ${u.qty}${unit}`;
+  }).join(', ');
+  const table = (headers, list, rowFn) => [boldRow(headers), ...list.slice().sort(byDate).map(rowFn)];
+  return [
+    { name: 'সারাংশ', widths: [42, 14, 18, 16, 18, 18, 20, 18], rows: summaryRows },
+    { name: 'কেনা', widths: [13, 22, 11, 9, 14, 30], rows: table(
+      ['তারিখ', 'আইটেম', 'পরিমাণ', 'একক', 'মোট দাম (৳)', 'নোট'],
+      db.purchases, p => [p.date, p.item, p.qty, p.unit, p.amount, p.note || '']) },
+    { name: 'প্রোডাকশন', widths: [13, 36, 12, 12, 14, 11, 15, 30], rows: table(
+      ['তারিখ', 'উপকরণ ব্যবহার', 'ছোট কাপ (পিস)', 'বড় কাপ (পিস)', '১০০ গ্রাম জার (পিস)', 'মোট পিস', 'উপকরণ খরচ (৳)', 'নোট'],
+      db.productions, pr => [pr.date, usageText(pr), pr.counts.small || 0, pr.counts.large || 0, pr.counts.jar || 0,
+        SIZE_KEYS.reduce((s, k) => s + (pr.counts[k] || 0), 0), pr.materialCost, pr.note || '']) },
+    { name: 'বিক্রি', widths: [13, 16, 12, 15, 13, 9, 22], rows: table(
+      ['তারিখ', 'সাইজ', 'পরিমাণ (পিস)', 'প্রতি পিস দাম (৳)', 'মোট (৳)', 'টাকা', 'ক্রেতা'],
+      db.sales, s => [s.date, SIZES[s.size] ? SIZES[s.size].label : s.size, s.qty, s.price, s.total, s.payment === 'due' ? 'বাকি' : 'নগদ', s.buyer || '']) },
+    { name: 'খরচ', widths: [13, 16, 34, 13], rows: table(
+      ['তারিখ', 'খাত', 'বিবরণ', 'টাকা (৳)'],
+      db.expenses, e => [e.date, e.category, e.description || '', e.amount]) }
+  ];
+}
+
 // ---------- API ----------
 async function api(req, res, url) {
   const p = url.pathname;
@@ -728,6 +870,19 @@ async function api(req, res, url) {
     }
     const daily = Object.values(dayMap).sort((a, b) => a.date.localeCompare(b.date));
     return send(res, 200, { ok: true, month, sizes: SIZES, figures: f, bySize, daily });
+  }
+
+  // ----- Excel export: the whole ledger as one .xlsx download -----
+  if (p === '/api/export.xlsx' && method === 'GET') {
+    const d = new Date();
+    const today = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    const buf = buildXlsx(exportSheets(today));
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename="shakti-bazar-hisab-${today}.xlsx"`,
+      'Content-Length': buf.length
+    });
+    return res.end(buf);
   }
 
   return err(res, 404, 'পাওয়া যায়নি।');

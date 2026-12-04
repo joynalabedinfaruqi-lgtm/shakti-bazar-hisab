@@ -34,6 +34,7 @@ const ICONS = {
   trash: '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M10 11v6"/><path d="M14 11v6"/>',
   plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
   drop: '<path d="M12 3s6.2 6.8 6.2 11a6.2 6.2 0 1 1-12.4 0C5.8 9.8 12 3 12 3z"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
   calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/>'
 };
 const icon = (name, size = 22) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
@@ -281,6 +282,8 @@ async function renderDashboard() {
     </div>
 
     <div class="card">
+      <button class="btn gold mb" id="export-xlsx">${icon('download', 18)} Excel ডাউনলোড</button>
+      <p class="muted mb">সব হিসাব — কেনা, প্রোডাকশন, বিক্রি, খরচ আর স্টক — একটা Excel ফাইলে নামিয়ে নিন।</p>
       <button class="btn ghost" id="chpw">${icon('lock', 18)} পাসওয়ার্ড বদলান</button>
       <button class="btn danger-ghost mt" id="logout">লগআউট</button>
     </div>
@@ -291,6 +294,7 @@ async function renderDashboard() {
   $('#add-prod').onclick = () => productionForm();
   $('#add-sale').onclick = () => saleForm();
   $('#add-exp').onclick = () => expenseForm();
+  $('#export-xlsx').onclick = () => { window.location.href = '/api/export.xlsx'; };
   $('#chpw').onclick = () => changePasswordModal();
   $('#logout').onclick = async () => { await api('/api/auth/logout', { method: 'POST' }).catch(() => {}); state.user = null; boot(); };
   const byId = {};
