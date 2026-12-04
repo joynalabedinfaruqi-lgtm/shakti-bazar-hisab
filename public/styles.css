@@ -150,7 +150,9 @@ select.inline-month{width:auto;display:inline-block}
 input[type="month"]{max-width:230px}
 select.inline-month{width:auto;display:inline-block}
 input[type="month"]{max-width:230px}
-body{padding-bottom:28px}
+/* content must clear the fixed bottom tab bar AND the 54px strip under it
+   (the strip is empty space where the Netlify badge pill floats) */
+body{padding-bottom:calc(76px + 54px + env(safe-area-inset-bottom))}
 .btn.sm{width:auto;padding:10px 16px;font-size:14.5px;min-height:44px}
 .hero-card.tap,.card.tap{cursor:pointer}
 .hero-card .hc-stats{display:flex;gap:10px;margin-top:10px}

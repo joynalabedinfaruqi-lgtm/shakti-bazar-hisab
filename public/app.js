@@ -60,7 +60,7 @@ async function api(path, opts = {}) {
     fetchJson(path, opts).then(fresh => {
       if (JSON.stringify(fresh) !== JSON.stringify(cached)) {
         apiCache.set(path, fresh);
-        if (state.user && !$('#modal-bg')) renderDashboard();
+        if (state.user && !$('#modal-bg')) refresh();
       }
     }).catch(() => {});
     return cached;
@@ -78,7 +78,7 @@ function hideLoad() { const d = $('#loadbar'); if (d) d.classList.remove('on'); 
 function toast(msg, ok = true) {
   const d = document.createElement('div');
   d.className = ok ? 'okmsg' : 'err';
-  d.style.cssText = 'position:fixed;left:14px;right:14px;bottom:88px;z-index:99;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,.2)';
+  d.style.cssText = 'position:fixed;left:14px;right:14px;bottom:calc(126px + env(safe-area-inset-bottom));z-index:99;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,.2)';
   d.textContent = msg;
   document.body.appendChild(d);
   setTimeout(() => d.remove(), 3400);
@@ -188,7 +188,14 @@ function authScreen(mode, data = {}) {
   }
 }
 
-// ---------------- single dashboard (everything on one screen) ----------------
+// ---------------- tabbed main screens (one section per tab) ----------------
+const TABS = [
+  { key: 'home', label: 'হোম', icon: 'home' },
+  { key: 'buy', label: 'কেনা', icon: 'basket' },
+  { key: 'prod', label: 'প্রোডাকশন', icon: 'package' },
+  { key: 'sale', label: 'বিক্রি', icon: 'cart' },
+  { key: 'more', label: 'আরও', icon: 'menu' }
+];
 function shell(content) {
   hideLoad();
   const u = state.user;
@@ -197,7 +204,22 @@ function shell(content) {
     <h1>শক্তির বাজার — হিসাব</h1>
     <div class="sub">${esc(u.name)} • মালিক</div>
   </div>
-  <div class="wrap">${content}</div>`;
+  <div class="wrap">${content}</div>
+  <nav class="bottomnav">
+    ${TABS.map(t => `<button data-tab="${t.key}" class="${state.tab === t.key ? 'active' : ''}"><span class="ic">${icon(t.icon)}</span>${t.label}</button>`).join('')}
+  </nav>`;
+  app.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => {
+    if (state.tab !== b.dataset.tab) { state.tab = b.dataset.tab; refresh(); }
+  });
+}
+function refresh() {
+  ({ home: renderHome, buy: renderBuy, prod: renderProd, sale: renderSale, more: renderMore })[state.tab]();
+}
+function mainScreen() { state.tab = 'home'; refresh(); }
+function handleDataError(e) {
+  hideLoad();
+  if (/লগইন সেশন/.test(e.message)) { state.user = null; boot(); return; }
+  toast(e.message, false);
 }
 function profitHtml(n) { return `<span class="${n < 0 ? 'neg' : 'pos'}">${money(n)}</span>`; }
 function recentDesc(e) {
@@ -209,15 +231,43 @@ function recentDesc(e) {
   if (e.kind === 'sale') return { title: `বিক্রি: ${sizeLabel(e.size)} ${bn(e.qty)} পিস`, sub: `${e.payment === 'due' ? 'বাকি' : 'নগদ'}${e.buyer ? ' • ' + esc(e.buyer) : ''} • ${dateLabel(e.date)}`, amount: money(e.total) };
   return { title: `খরচ: ${esc(e.category)}`, sub: `${esc(e.description) || '—'} • ${dateLabel(e.date)}`, amount: money(e.amount) };
 }
-async function renderDashboard() {
+function openEntryForm(e) {
+  if (e.kind === 'purchase') purchaseForm(e);
+  else if (e.kind === 'production') productionForm(e);
+  else if (e.kind === 'sale') saleForm(e);
+  else expenseForm(e);
+}
+async function deleteEntry(kind, entryId) {
+  if (!confirm('এই এন্ট্রিটা মুছে ফেলবেন?')) return;
+  const coll = { purchase: 'purchases', production: 'productions', sale: 'sales', expense: 'expenses' }[kind];
+  try { await api(`/api/${coll}/${entryId}`, { method: 'DELETE' }); toast('মুছে ফেলা হয়েছে'); refresh(); }
+  catch (err) { toast(err.message, false); }
+}
+function entryListHtml(entries) {
+  if (!entries.length) return '<p class="muted">কোনো এন্ট্রি নেই।</p>';
+  return entries.map(e => { const r = recentDesc(e); return `
+    <div class="list-row">
+      <div class="entry-main"><div class="lr-title">${r.title}</div><div class="lr-sub">${r.sub}</div></div>
+      <b>${r.amount}</b>
+      <div class="entry-actions">
+        <button class="icon-btn" data-edit="${e.kind}:${e.id}" title="বদলান">${icon('pencil', 17)}</button>
+        <button class="icon-btn danger" data-del="${e.kind}:${e.id}" title="মুছুন">${icon('trash', 17)}</button>
+      </div>
+    </div>`; }).join('');
+}
+function wireEntryList(entries) {
+  const byId = {};
+  for (const e of entries) byId[e.kind + ':' + e.id] = e;
+  document.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => { const e = byId[b.dataset.edit]; if (e) openEntryForm(e); });
+  document.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { const [kind, entryId] = b.dataset.del.split(':'); deleteEntry(kind, entryId); });
+}
+
+// ---- হোম: slim summary only (today, month profit, three packs) ----
+async function renderHome() {
   showLoad();
   let d;
   try { d = await api(`/api/dashboard?month=${monthStr()}&today=${todayStr()}`); }
-  catch (e) {
-    hideLoad();
-    if (/লগইন সেশন/.test(e.message)) { state.user = null; boot(); return; }
-    toast(e.message, false); return;
-  }
+  catch (e) { handleDataError(e); return; }
   const m = d.month;
   const totalStock = SIZE_KEYS.reduce((s, k) => s + d.finished[k].stock, 0);
   const packCard = k => {
@@ -262,31 +312,6 @@ async function renderDashboard() {
 
     <div class="sec-label">প্যাক অনুযায়ী হিসাব</div>
     ${SIZE_KEYS.map(packCard).join('')}
-
-    <div class="sec-label">কাঁচামাল ও প্যাকেজিং স্টক</div>
-    <div class="card">
-      ${d.raw.length ? d.raw.map(r => `<div class="kv"><span>${esc(r.item)}</span><b>${qfmt(r.balance)} ${esc(r.unit)}</b><span class="muted">গড় ${money(r.avgRate)}/${esc(r.unit)}</span></div>`).join('') : '<p class="muted">এখনো কোনো মাল কেনা হয়নি।</p>'}
-    </div>
-
-    <div class="sec-label">সাম্প্রতিক এন্ট্রি</div>
-    <div class="card">
-      ${d.recent.length ? d.recent.map(e => { const r = recentDesc(e); return `
-        <div class="list-row">
-          <div class="entry-main"><div class="lr-title">${r.title}</div><div class="lr-sub">${r.sub}</div></div>
-          <b>${r.amount}</b>
-          <div class="entry-actions">
-            <button class="icon-btn" data-edit="${e.kind}:${e.id}" title="বদলান">${icon('pencil', 17)}</button>
-            <button class="icon-btn danger" data-del="${e.kind}:${e.id}" title="মুছুন">${icon('trash', 17)}</button>
-          </div>
-        </div>`; }).join('') : '<p class="muted">এখনো কোনো এন্ট্রি নেই। উপরের বোতাম দিয়ে শুরু করুন।</p>'}
-    </div>
-
-    <div class="card">
-      <button class="btn gold mb" id="export-xlsx">${icon('download', 18)} Excel ডাউনলোড</button>
-      <p class="muted mb">সব হিসাব — কেনা, প্রোডাকশন, বিক্রি, খরচ আর স্টক — একটা Excel ফাইলে নামিয়ে নিন।</p>
-      <button class="btn ghost" id="chpw">${icon('lock', 18)} পাসওয়ার্ড বদলান</button>
-      <button class="btn danger-ghost mt" id="logout">লগআউট</button>
-    </div>
   </div>`);
   $('#today-card').onclick = () => dailyOverlay(todayStr());
   $('#month-card').onclick = () => reportOverlay(monthStr());
@@ -294,27 +319,149 @@ async function renderDashboard() {
   $('#add-prod').onclick = () => productionForm();
   $('#add-sale').onclick = () => saleForm();
   $('#add-exp').onclick = () => expenseForm();
+}
+
+// ---- কেনা: raw-material purchases + material stock ----
+async function renderBuy() {
+  showLoad();
+  let stock, list;
+  try {
+    [stock, list] = await Promise.all([api('/api/stock'), api(`/api/purchases?month=${state.buyMonth}`)]);
+  } catch (e) { handleDataError(e); return; }
+  const entries = list.entries.map(e => ({ kind: 'purchase', ...e }));
+  const total = entries.reduce((s, e) => s + e.amount, 0);
+  shell(`
+  <div class="pad barewrap">
+    <div class="page-title">কেনা</div>
+    <div class="page-sub">কাঁচামাল ও প্যাকেজিং কেনা আর হাতে থাকা স্টক</div>
+    <button class="btn" id="buy-add">${icon('basket', 19)} মাল কেনা যোগ করুন</button>
+
+    <div class="sec-label">কাঁচামাল ও প্যাকেজিং স্টক</div>
+    <div class="card">
+      ${stock.raw.length ? stock.raw.map(r => `<div class="kv"><span>${esc(r.item)}</span><b>${qfmt(r.balance)} ${esc(r.unit)}</b><span class="muted">গড় ${money(r.avgRate)}/${esc(r.unit)}</span></div>`).join('') : '<p class="muted">এখনো কোনো মাল কেনা হয়নি।</p>'}
+    </div>
+
+    <div class="sec-label">কেনার তালিকা</div>
+    <div class="card">
+      <label>মাস</label><input type="month" id="buy-month" value="${state.buyMonth}">
+      <div class="kv total"><span>${monthLabel(state.buyMonth)} — মোট কেনা</span><b>${money(total)}</b></div>
+      ${entryListHtml(entries)}
+    </div>
+  </div>`);
+  $('#buy-add').onclick = () => purchaseForm();
+  $('#buy-month').onchange = () => { state.buyMonth = $('#buy-month').value || monthStr(); refresh(); };
+  wireEntryList(entries);
+}
+
+// ---- প্রোডাকশন: production entries + finished-pack stock ----
+async function renderProd() {
+  showLoad();
+  let stock, list;
+  try {
+    [stock, list] = await Promise.all([api('/api/stock'), api(`/api/productions?month=${state.prodMonth}`)]);
+  } catch (e) { handleDataError(e); return; }
+  const entries = list.entries.map(e => ({ kind: 'production', ...e }));
+  const totalPieces = entries.reduce((s, e) => s + SIZE_KEYS.reduce((a, k) => a + (e.counts[k] || 0), 0), 0);
+  shell(`
+  <div class="pad barewrap">
+    <div class="page-title">প্রোডাকশন</div>
+    <div class="page-sub">কোন সাইজে কত পিস বানালেন আর তৈরি স্টক</div>
+    <button class="btn" id="prod-add">${icon('package', 19)} প্রোডাকশন যোগ করুন</button>
+
+    <div class="sec-label">তৈরি প্যাকের স্টক</div>
+    <div class="card">
+      <div class="stockgrid">
+        ${SIZE_KEYS.map(k => { const f = stock.finished[k]; return `<div class="stockcell"><b>${bn(f.stock)}</b><span>${esc(f.label)}</span><small>বানানো ${bn(f.produced)} • বিক্রি ${bn(f.sold)}</small></div>`; }).join('')}
+      </div>
+    </div>
+
+    <div class="sec-label">প্রোডাকশনের তালিকা</div>
+    <div class="card">
+      <label>মাস</label><input type="month" id="prod-month" value="${state.prodMonth}">
+      <div class="kv total"><span>${monthLabel(state.prodMonth)} — মোট প্রোডাকশন</span><b>${bn(totalPieces)} পিস</b></div>
+      ${entryListHtml(entries)}
+    </div>
+  </div>`);
+  $('#prod-add').onclick = () => productionForm();
+  $('#prod-month').onchange = () => { state.prodMonth = $('#prod-month').value || monthStr(); refresh(); };
+  wireEntryList(entries);
+}
+
+// ---- বিক্রি: sales + other expenses ----
+async function renderSale() {
+  showLoad();
+  let sales, exps;
+  try {
+    [sales, exps] = await Promise.all([api(`/api/sales?month=${state.saleMonth}`), api(`/api/expenses?month=${state.expMonth}`)]);
+  } catch (e) { handleDataError(e); return; }
+  const sEntries = sales.entries.map(e => ({ kind: 'sale', ...e }));
+  const eEntries = exps.entries.map(e => ({ kind: 'expense', ...e }));
+  const sTotal = sEntries.reduce((s, e) => s + e.total, 0);
+  const sPieces = sEntries.reduce((s, e) => s + e.qty, 0);
+  const eTotal = eEntries.reduce((s, e) => s + e.amount, 0);
+  shell(`
+  <div class="pad barewrap">
+    <div class="page-title">বিক্রি</div>
+    <div class="page-sub">বিক্রির হিসাব আর অন্যান্য খরচ</div>
+    <button class="btn" id="sale-add">${icon('cart', 19)} বিক্রি যোগ করুন</button>
+
+    <div class="sec-label">বিক্রির তালিকা</div>
+    <div class="card">
+      <label>মাস</label><input type="month" id="sale-month" value="${state.saleMonth}">
+      <div class="kv total"><span>${monthLabel(state.saleMonth)} — মোট বিক্রি</span><b>${bn(sPieces)} পিস • ${money(sTotal)}</b></div>
+      ${entryListHtml(sEntries)}
+    </div>
+
+    <div class="sec-label">অন্যান্য খরচ</div>
+    <div class="card">
+      <label>মাস</label><input type="month" id="exp-month" value="${state.expMonth}">
+      <div class="kv total"><span>${monthLabel(state.expMonth)} — মোট খরচ</span><b>${money(eTotal)}</b></div>
+      ${entryListHtml(eEntries)}
+      <button class="btn ghost sm mt" id="exp-add">${icon('wallet', 18)} খরচ যোগ করুন</button>
+    </div>
+  </div>`);
+  $('#sale-add').onclick = () => saleForm();
+  $('#exp-add').onclick = () => expenseForm();
+  $('#sale-month').onchange = () => { state.saleMonth = $('#sale-month').value || monthStr(); refresh(); };
+  $('#exp-month').onchange = () => { state.expMonth = $('#exp-month').value || monthStr(); refresh(); };
+  wireEntryList([...sEntries, ...eEntries]);
+}
+
+// ---- আরও: Excel, reports, history, account ----
+async function renderMore() {
+  showLoad();
+  let d;
+  try { d = await api(`/api/dashboard?month=${monthStr()}&today=${todayStr()}`); }
+  catch (e) { handleDataError(e); return; }
+  shell(`
+  <div class="pad barewrap">
+    <div class="page-title">আরও</div>
+    <div class="page-sub">Excel, রিপোর্ট আর অ্যাকাউন্ট</div>
+
+    <div class="card">
+      <button class="btn gold mb" id="export-xlsx">${icon('download', 18)} Excel ডাউনলোড</button>
+      <p class="muted mb">সব হিসাব — কেনা, প্রোডাকশন, বিক্রি, খরচ আর স্টক — একটা Excel ফাইলে নামিয়ে নিন।</p>
+      <button class="btn ghost mb" id="more-report">${icon('chart', 18)} মাসিক রিপোর্ট</button>
+      <button class="btn ghost" id="more-daily">${icon('calendar', 18)} দৈনিক হিসাব</button>
+    </div>
+
+    <div class="sec-label">সাম্প্রতিক এন্ট্রি</div>
+    <div class="card">
+      ${d.recent.length ? entryListHtml(d.recent) : '<p class="muted">এখনো কোনো এন্ট্রি নেই।</p>'}
+    </div>
+
+    <div class="card">
+      <button class="btn ghost" id="chpw">${icon('lock', 18)} পাসওয়ার্ড বদলান</button>
+      <button class="btn danger-ghost mt" id="logout">লগআউট</button>
+    </div>
+  </div>`);
   $('#export-xlsx').onclick = () => { window.location.href = '/api/export.xlsx'; };
+  $('#more-report').onclick = () => reportOverlay(monthStr());
+  $('#more-daily').onclick = () => dailyOverlay(todayStr());
   $('#chpw').onclick = () => changePasswordModal();
   $('#logout').onclick = async () => { await api('/api/auth/logout', { method: 'POST' }).catch(() => {}); state.user = null; boot(); };
-  const byId = {};
-  for (const e of d.recent) byId[e.kind + ':' + e.id] = e;
-  document.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => {
-    const e = byId[b.dataset.edit]; if (!e) return;
-    if (e.kind === 'purchase') purchaseForm(e);
-    else if (e.kind === 'production') productionForm(e);
-    else if (e.kind === 'sale') saleForm(e);
-    else expenseForm(e);
-  });
-  document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
-    if (!confirm('এই এন্ট্রিটা মুছে ফেলবেন?')) return;
-    const [kind, entryId] = b.dataset.del.split(':');
-    const coll = { purchase: 'purchases', production: 'productions', sale: 'sales', expense: 'expenses' }[kind];
-    try { await api(`/api/${coll}/${entryId}`, { method: 'DELETE' }); toast('মুছে ফেলা হয়েছে'); renderDashboard(); }
-    catch (err) { toast(err.message, false); }
-  });
+  wireEntryList(d.recent);
 }
-function mainScreen() { renderDashboard(); }
 
 
 // ---------------- modal ----------------
@@ -351,7 +498,7 @@ async function purchaseForm(e = null) {
     const body = { date: $('#pf-date').value, item: $('#pf-item').value, qty: Number($('#pf-qty').value), unit: $('#pf-unit').value, amount: Number($('#pf-amount').value), note: $('#pf-note').value };
     try {
       await api(e ? `/api/purchases/${e.id}` : '/api/purchases', { method: e ? 'PUT' : 'POST', body });
-      closeModal(); toast('সংরক্ষণ হয়েছে'); renderDashboard();
+      closeModal(); toast('সংরক্ষণ হয়েছে'); refresh();
     } catch (err) { $('#pf-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
@@ -389,7 +536,7 @@ async function productionForm(e = null) {
       closeModal();
       if (r.usageWarnings && r.usageWarnings.length) toast(`সংরক্ষণ হয়েছে — তবে স্টকে কম আছে: ${r.usageWarnings.join(', ')}`, false);
       else toast('সংরক্ষণ হয়েছে');
-      renderDashboard();
+      refresh();
     } catch (err) { $('#pr-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
@@ -421,7 +568,7 @@ function saleForm(e = null) {
       closeModal();
       if (r.stockWarning) toast(`সংরক্ষণ হয়েছে — সাবধান: ${sizeLabel(body.size)}-এর স্টক ${bn(Math.abs(r.stockAfter))} পিস কম পড়েছে`, false);
       else toast('সংরক্ষণ হয়েছে');
-      renderDashboard();
+      refresh();
     } catch (err) { $('#sf-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
@@ -439,7 +586,7 @@ function expenseForm(e = null) {
     const body = { date: $('#ef-date').value, category: $('#ef-cat').value, description: $('#ef-desc').value, amount: Number($('#ef-amount').value) };
     try {
       await api(e ? `/api/expenses/${e.id}` : '/api/expenses', { method: e ? 'PUT' : 'POST', body });
-      closeModal(); toast('সংরক্ষণ হয়েছে'); renderDashboard();
+      closeModal(); toast('সংরক্ষণ হয়েছে'); refresh();
     } catch (err) { $('#ef-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
