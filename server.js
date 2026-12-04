@@ -1,0 +1,805 @@
+'use strict';
+/*
+ * শক্তির বাজার — হিসাব (Mini Honey Nut business accounting)
+ * Portable self-hosted server, same architecture as the madrasa app:
+ * Storage: PostgreSQL (e.g. Neon) when DATABASE_URL is set — the app state is
+ * kept as a single JSONB document; otherwise a local JSON file with atomic
+ * writes. The only external dependency is `pg`, required lazily and only in
+ * PostgreSQL mode, so plain local runs still need no npm packages.
+ * Run: node server.js   (PORT from environment or .env, default 8080)
+ *
+ * Accounting model (full inventory chain):
+ *  - কেনা (purchases) build raw-material / packaging stock and record cash out.
+ *  - প্রোডাকশন (production batches) consume raw stock (valued at each item's
+ *    average purchase rate) and produce finished packs; the batch material
+ *    cost is split across sizes in proportion to selling price (২০:৩০:৯৯)
+ *    and stored per batch as a per-size unit cost.
+ *  - বিক্রি (sales) draw down finished stock.
+ *  - লাভ = বিক্রি − বিক্রিত প্যাকের কস্টিং (sold qty × weighted-average unit
+ *    cost) − অন্যান্য খরচ. Purchases are NOT expensed directly; a separate
+ *    ক্যাশ হিসাব line shows বিক্রি − কেনা − খরচ.
+ * Every figure is computed from the entry lists on read — no totals are
+ * stored as typed-in values (batch unit costs are stored snapshots, taken
+ * at batch creation/edit time from the then-current average rates).
+ */
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const tls = require('node:tls');
+
+// ---------- .env ----------
+const ROOT = __dirname;
+function loadEnv() {
+  const p = path.join(ROOT, '.env');
+  const env = {};
+  if (fs.existsSync(p)) {
+    for (const line of fs.readFileSync(p, 'utf8').split('\n')) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/i);
+      if (m) env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+    }
+  }
+  return env;
+}
+const ENV = Object.assign({}, loadEnv(), process.env);
+const PORT = parseInt(process.env.PORT || ENV.PORT || '8080', 10);
+const DATA_DIR = ENV.DATA_DIR ? path.resolve(ENV.DATA_DIR) : path.join(ROOT, 'data');
+const DB_FILE = path.join(DATA_DIR, 'db.json');
+const PUBLIC_DIR = path.join(ROOT, 'public');
+const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
+
+// ---------- product sizes ----------
+// Finished-goods sizes with their default selling price (editable per sale).
+// The same prices are the weights for splitting a batch's material cost.
+const SIZES = {
+  small: { label: 'ছোট কাপ', price: 20 },
+  large: { label: 'বড় কাপ', price: 30 },
+  jar: { label: '১০০ গ্রাম জার', price: 99 }
+};
+const SIZE_KEYS = Object.keys(SIZES);
+
+// ---------- database ----------
+// Two storage backends with an identical data model and behavior:
+//  - DATABASE_URL set   -> PostgreSQL (e.g. Neon free plan). The whole app
+//    state lives as a single JSONB document (table `app_state`, one row).
+//  - DATABASE_URL unset -> local JSON file (data/db.json), atomic writes.
+const DATABASE_URL = ENV.DATABASE_URL || '';
+const USE_PG = !!DATABASE_URL;
+let pgPool = null;
+let pgSaveChain = Promise.resolve();
+let pgSaveQueued = false;
+
+function emptyDb() {
+  return {
+    accounts: [],    // {id,name,identifier,kind:'mobile'|'email',passHash,salt,isActive,createdAt} — single owner
+    sessions: [],    // {token,accountId,expiresAt}
+    resets: [],      // {id,accountId,codeHash,expiresAt,attempts}
+    purchases: [],   // {id,date,item,qty,unit,amount,note,createdAt}  কেনা (কাঁচামাল/প্যাকেজিং স্টক ইন)
+    productions: [], // {id,date,usage:[{item,qty}],counts:{small,large,jar},materialCost,sizeCosts:{size:unitCost|null},note,createdAt}
+    sales: [],       // {id,date,size,qty,price,total,payment:'cash'|'due',buyer,createdAt}
+    expenses: []     // {id,date,category,description,amount,createdAt}  অন্যান্য খরচ
+  };
+}
+let db;
+function fillDefaults() {
+  const e = emptyDb();
+  for (const k of Object.keys(e)) if (db[k] === undefined) db[k] = e[k];
+}
+function loadDb() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (fs.existsSync(DB_FILE)) {
+    try { db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8')); }
+    catch { db = emptyDb(); }
+  } else db = emptyDb();
+  fillDefaults();
+}
+// Queue a write of the current in-memory state to PostgreSQL. Writes are
+// serialized on a promise chain and each one snapshots the latest state, so
+// bursts of mutations collapse into consistent, in-order saves.
+function pgPersist() {
+  pgSaveChain = pgSaveChain.then(async () => {
+    const doc = JSON.stringify(db);
+    await pgPool.query(
+      `INSERT INTO app_state (id, doc) VALUES (1, $1::jsonb)
+       ON CONFLICT (id) DO UPDATE SET doc = EXCLUDED.doc, updated_at = now()`,
+      [doc]
+    );
+  }).catch(e => console.error('Postgres save failed:', e.message));
+  return pgSaveChain;
+}
+function pgPersistSoon() {
+  if (pgSaveQueued) return;
+  pgSaveQueued = true;
+  setImmediate(() => { pgSaveQueued = false; pgPersist(); });
+}
+// Load the state from PostgreSQL into memory (DATABASE_URL mode).
+async function initPg() {
+  let Pool;
+  try { ({ Pool } = require('pg')); }
+  catch {
+    console.error('DATABASE_URL is set but the "pg" package is not installed. Run: npm install');
+    process.exit(1);
+  }
+  pgPool = new Pool({
+    connectionString: DATABASE_URL,
+    ssl: /sslmode=disable/.test(DATABASE_URL) ? false : { rejectUnauthorized: false },
+    connectionTimeoutMillis: 15000,
+    max: 3
+  });
+  pgPool.on('error', e => console.error('Postgres pool error:', e.message));
+  await pgPool.query(`CREATE TABLE IF NOT EXISTS app_state (
+    id integer PRIMARY KEY,
+    doc jsonb NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`);
+  const r = await pgPool.query('SELECT doc FROM app_state WHERE id = 1');
+  if (r.rows.length && r.rows[0].doc != null) {
+    db = typeof r.rows[0].doc === 'string' ? JSON.parse(r.rows[0].doc) : r.rows[0].doc;
+  } else {
+    db = emptyDb();
+    await pgPersist();
+  }
+  fillDefaults();
+}
+async function initDb() {
+  if (USE_PG) await initPg(); else loadDb();
+}
+// Lazy, shared database initialization. Standalone mode initializes before
+// listening; serverless mode initializes on the first API request, so
+// merely importing this module never touches the database or the disk.
+let dbInitPromise = null;
+function ensureDb() {
+  if (!dbInitPromise) dbInitPromise = initDb();
+  return dbInitPromise;
+}
+let saveQueued = false;
+function saveDb() {
+  if (USE_PG) { pgPersistSoon(); return; }
+  // atomic write: tmp file + fsync + rename
+  const tmp = DB_FILE + '.tmp';
+  const fd = fs.openSync(tmp, 'w');
+  fs.writeSync(fd, JSON.stringify(db));
+  fs.fsyncSync(fd);
+  fs.closeSync(fd);
+  fs.renameSync(tmp, DB_FILE);
+}
+function saveDbSoon() {
+  if (saveQueued) return;
+  saveQueued = true;
+  setImmediate(() => { saveQueued = false; saveDb(); });
+}
+const id = () => crypto.randomUUID();
+
+// ---------- helpers ----------
+function normalizeIdentifier(raw) {
+  const s = String(raw || '').trim();
+  if (s.includes('@')) return { identifier: s.toLowerCase(), kind: 'email' };
+  let d = s.replace(/[\s\-()]/g, '');
+  if (d.startsWith('+')) d = d.slice(1);
+  if (/^01\d{9}$/.test(d)) d = '880' + d.slice(1);
+  return { identifier: '+' + d, kind: 'mobile' };
+}
+function hashPassword(password, salt) {
+  return crypto.scryptSync(String(password), salt, 64).toString('hex');
+}
+function newAccountPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return { salt, passHash: hashPassword(password, salt) };
+}
+function checkPassword(account, password) {
+  const h = hashPassword(password, account.salt);
+  return crypto.timingSafeEqual(Buffer.from(h, 'hex'), Buffer.from(account.passHash, 'hex'));
+}
+const sha256 = s => crypto.createHash('sha256').update(String(s)).digest('hex');
+
+function parseCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+function currentSession(req) {
+  const token = parseCookies(req).sid;
+  if (!token) return null;
+  const s = db.sessions.find(x => x.token === token);
+  if (!s || s.expiresAt < Date.now()) return null;
+  const account = db.accounts.find(a => a.id === s.accountId);
+  if (!account || !account.isActive) return null;
+  return { token, account };
+}
+function send(res, code, obj, headers = {}) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, headers));
+  res.end(body);
+}
+const err = (res, code, message) => send(res, code, { ok: false, error: message });
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    req.on('data', c => { data += c; if (data.length > 1e6) req.destroy(); });
+    req.on('end', () => { try { resolve(data ? JSON.parse(data) : {}); } catch { resolve({}); } });
+    req.on('error', reject);
+  });
+}
+function publicAccount(a) {
+  return { id: a.id, name: a.name, identifier: a.identifier, kind: a.kind, isActive: a.isActive };
+}
+const round2 = n => Math.round((Number(n) || 0) * 100) / 100;
+const roundQty = n => Math.round((Number(n) || 0) * 1000) / 1000;
+const validDate = s => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
+const validMonth = s => /^\d{4}-\d{2}$/.test(String(s || ''));
+
+// ---------- derived figures (computed from entries, never stored) ----------
+// Raw-material / packaging stock register, keyed by item name (free text).
+// balance = মোট কেনা − প্রোডাকশনে ব্যবহৃত; avgRate = মোট কেনার টাকা ÷ মোট কেনা পরিমাণ.
+// excludeProductionId: when editing a batch, its own usage is not counted
+// against the stock available to it.
+function rawStockMap(excludeProductionId) {
+  const map = {};
+  for (const p of db.purchases) {
+    const rec = map[p.item] || (map[p.item] = { item: p.item, unit: p.unit, purchasedQty: 0, totalAmount: 0, usedQty: 0 });
+    rec.purchasedQty = roundQty(rec.purchasedQty + (Number(p.qty) || 0));
+    rec.totalAmount = round2(rec.totalAmount + (Number(p.amount) || 0));
+    rec.unit = p.unit; // latest purchase's unit is the display unit
+  }
+  for (const pr of db.productions) {
+    if (excludeProductionId && pr.id === excludeProductionId) continue;
+    for (const u of pr.usage || []) {
+      const rec = map[u.item] || (map[u.item] = { item: u.item, unit: '', purchasedQty: 0, totalAmount: 0, usedQty: 0 });
+      rec.usedQty = roundQty(rec.usedQty + (Number(u.qty) || 0));
+    }
+  }
+  for (const rec of Object.values(map)) {
+    rec.avgRate = rec.purchasedQty ? rec.totalAmount / rec.purchasedQty : 0; // unrounded, internal
+    rec.balance = roundQty(rec.purchasedQty - rec.usedQty);
+  }
+  return map;
+}
+function rawStockList() {
+  return Object.values(rawStockMap(null))
+    .map(rec => Object.assign({}, rec, { avgRate: round2(rec.avgRate), totalAmount: round2(rec.totalAmount) }))
+    .sort((a, b) => a.item.localeCompare(b.item, 'bn'));
+}
+// Finished-goods stats per size (all time): produced qty, production value
+// (qty × the producing batch's stored unit cost), weighted-average unit
+// cost, sold qty and current stock in pieces.
+function finishedStats() {
+  const stats = {};
+  for (const k of SIZE_KEYS) stats[k] = { produced: 0, value: 0, sold: 0 };
+  for (const pr of db.productions) {
+    for (const k of SIZE_KEYS) {
+      const q = Number(pr.counts[k]) || 0;
+      if (!q) continue;
+      const uc = pr.sizeCosts && pr.sizeCosts[k] != null ? Number(pr.sizeCosts[k]) : 0;
+      stats[k].produced += q;
+      stats[k].value += q * uc;
+    }
+  }
+  for (const s of db.sales) if (stats[s.size]) stats[s.size].sold += Number(s.qty) || 0;
+  for (const k of SIZE_KEYS) {
+    const st = stats[k];
+    st.avgUnitCostRaw = st.produced ? st.value / st.produced : 0;
+    st.avgUnitCost = round2(st.avgUnitCostRaw);
+    st.stock = st.produced - st.sold;
+    st.value = round2(st.value);
+  }
+  return stats;
+}
+function finishedStock(excludeSaleId) {
+  const st = finishedStats();
+  const out = {};
+  for (const k of SIZE_KEYS) out[k] = st[k].stock;
+  if (excludeSaleId) {
+    const s = db.sales.find(x => x.id === excludeSaleId);
+    if (s && out[s.size] !== undefined) out[s.size] += Number(s.qty) || 0;
+  }
+  return out;
+}
+function sumSales(list) {
+  return { amount: round2(list.reduce((s, x) => s + x.total, 0)), pieces: list.reduce((s, x) => s + x.qty, 0) };
+}
+// One month's full picture. Profit is costing-based: sales − COGS (sold qty
+// × weighted-average unit cost) − other expenses. Purchases are cash out
+// (they build stock), shown separately and in the cash line.
+function monthFigures(month) {
+  const sales = db.sales.filter(x => x.date.startsWith(month));
+  const purchases = db.purchases.filter(x => x.date.startsWith(month));
+  const expenses = db.expenses.filter(x => x.date.startsWith(month));
+  const s = sumSales(sales);
+  const purchaseTotal = round2(purchases.reduce((t, x) => t + x.amount, 0));
+  const expenseTotal = round2(expenses.reduce((t, x) => t + x.amount, 0));
+  const fin = finishedStats();
+  let cogs = 0;
+  for (const k of SIZE_KEYS) {
+    const soldQty = sales.filter(x => x.size === k).reduce((t, x) => t + x.qty, 0);
+    cogs += soldQty * fin[k].avgUnitCostRaw;
+  }
+  cogs = round2(cogs);
+  const grossProfit = round2(s.amount - cogs);
+  const netProfit = round2(grossProfit - expenseTotal);
+  return {
+    salesAmount: s.amount, salesPieces: s.pieces,
+    purchaseTotal, expenseTotal, cogs, grossProfit, netProfit,
+    cashBalance: round2(s.amount - purchaseTotal - expenseTotal),
+    dueAmount: round2(sales.filter(x => x.payment === 'due').reduce((t, x) => t + x.total, 0))
+  };
+}
+
+// ---------- minimal SMTP sender (Gmail, implicit TLS port 465 or STARTTLS 587) ----------
+function smtpSend({ host, port, user, pass, from, to, subject, text }) {
+  return new Promise((resolve, reject) => {
+    const secure = Number(port) === 465;
+    const { connect } = require('node:net');
+    let sock, buf = '', stage = 0;
+    const lines = [];
+    function write(s) { sock.write(s + '\r\n'); }
+    function upgrade() {
+      sock.removeAllListeners('data');
+      sock = tls.connect({ socket: sock, servername: host }, () => {
+        sock.on('data', onData);
+        stage = 1; // after STARTTLS, server sends nothing; we send EHLO again
+        write(`EHLO localhost`);
+      });
+      sock.on('error', reject);
+    }
+    function onData(d) {
+      buf += d.toString();
+      let idx;
+      while ((idx = buf.indexOf('\r\n')) >= 0) {
+        const line = buf.slice(0, idx); buf = buf.slice(idx + 2);
+        lines.push(line);
+        if (/^\d{3} /.test(line) || /^\d{3}$/.test(line)) handle(line);
+      }
+    }
+    function handle(line) {
+      const code = line.slice(0, 3);
+      try {
+        if (stage === 0) { // greeting
+          if (code !== '220') throw new Error('SMTP greeting: ' + line);
+          write(`EHLO localhost`);
+          stage = secure ? 2 : 1;
+        } else if (stage === 1) { // EHLO done (plain) -> STARTTLS, or post-TLS EHLO done -> auth
+          if (!secure && lines.join('\n').includes('STARTTLS') && !handle.tlsDone) {
+            handle.tlsDone = true; write('STARTTLS'); stage = 99;
+          } else { write('AUTH LOGIN'); stage = 3; }
+        } else if (stage === 99) {
+          if (code !== '220') throw new Error('STARTTLS: ' + line);
+          lines.length = 0; upgrade();
+        } else if (stage === 3) { write(Buffer.from(user).toString('base64')); stage = 4; }
+        else if (stage === 4) { write(Buffer.from(pass).toString('base64')); stage = 5; }
+        else if (stage === 5) {
+          if (code !== '235') throw new Error('SMTP auth failed: ' + line);
+          write(`MAIL FROM:<${from}>`); stage = 6;
+        } else if (stage === 6) { write(`RCPT TO:<${to}>`); stage = 7; }
+        else if (stage === 7) { write('DATA'); stage = 8; }
+        else if (stage === 8) {
+          const msg = `From: ${from}\r\nTo: ${to}\r\nSubject: =?UTF-8?B?${Buffer.from(subject).toString('base64')}?=\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${text}\r\n.`;
+          write(msg); stage = 9;
+        } else if (stage === 9) { write('QUIT'); sock.end(); resolve(true); }
+      } catch (e) { try { sock.destroy(); } catch {} reject(e); }
+    }
+    sock = connect(Number(port), host, () => {});
+    sock.on('data', onData);
+    sock.on('error', reject);
+    setTimeout(() => reject(new Error('SMTP timeout')), 20000);
+  });
+}
+function smtpConfigured() {
+  return !!(ENV.SMTP_HOST && ENV.SMTP_USER && ENV.SMTP_PASS);
+}
+async function sendResetEmail(to, code) {
+  await smtpSend({
+    host: ENV.SMTP_HOST, port: ENV.SMTP_PORT || 465,
+    user: ENV.SMTP_USER, pass: ENV.SMTP_PASS,
+    from: ENV.SMTP_FROM || ENV.SMTP_USER, to,
+    subject: 'শক্তির বাজার হিসাব — পাসওয়ার্ড রিকভারি কোড',
+    text: `আপনার পাসওয়ার্ড রিকভারি কোড: ${code}\nকোডটি ১০ মিনিট বৈধ থাকবে। আপনি এই কোড না চেয়ে থাকলে বার্তাটি উপেক্ষা করুন।`
+  });
+}
+
+// ---------- entry builders / validation ----------
+function buildPurchase(body, existing) {
+  const item = String(body.item || '').trim();
+  const qty = Number(body.qty);
+  const amount = round2(body.amount);
+  if (!validDate(body.date)) return { error: 'তারিখ ঠিকমতো দিন।' };
+  if (!item) return { error: 'আইটেমের নাম দিন।' };
+  if (!(qty > 0)) return { error: 'পরিমাণ দিন।' };
+  if (!(amount > 0)) return { error: 'মোট দাম দিন।' };
+  return {
+    entry: Object.assign(existing || { id: id(), createdAt: Date.now() }, {
+      date: body.date, item, qty, unit: String(body.unit || 'কেজি'),
+      amount, note: String(body.note || '')
+    })
+  };
+}
+function buildProduction(body, existing) {
+  if (!validDate(body.date)) return { error: 'তারিখ ঠিকমতো দিন।' };
+  const counts = {};
+  let totalPacks = 0, totalWeight = 0;
+  for (const k of SIZE_KEYS) {
+    const v = Math.floor(Number(body.counts && body.counts[k]) || 0);
+    if (v < 0) return { error: 'পিস সংখ্যা ঋণাত্মক হতে পারে না।' };
+    counts[k] = v; totalPacks += v; totalWeight += v * SIZES[k].price;
+  }
+  if (totalPacks <= 0) return { error: 'অন্তত এক সাইজে কিছু পিস বানানোর সংখ্যা দিন।' };
+  // উপকরণ ব্যবহার (optional lines): each line is valued at the item's
+  // average purchase rate; insufficient stock warns but never blocks.
+  const stock = rawStockMap(existing ? existing.id : null);
+  const usage = [];
+  const usageWarnings = [];
+  let materialCost = 0;
+  for (const line of Array.isArray(body.usage) ? body.usage : []) {
+    const item = String(line && line.item || '').trim();
+    const qty = Number(line && line.qty);
+    if (!item || !(qty > 0)) continue;
+    const rec = stock[item];
+    const rate = rec ? rec.avgRate : 0;
+    materialCost += qty * rate;
+    if (!rec || qty > rec.balance) usageWarnings.push(item);
+    usage.push({ item, qty });
+  }
+  materialCost = round2(materialCost);
+  // Split the batch cost across sizes in proportion to selling price
+  // (২০:৩০:৯৯): unitCost_k = materialCost × price_k ÷ Σ(counts × price).
+  const sizeCosts = {};
+  for (const k of SIZE_KEYS) {
+    sizeCosts[k] = counts[k] > 0 ? round2(materialCost * SIZES[k].price / totalWeight) : null;
+  }
+  return {
+    entry: Object.assign(existing || { id: id(), createdAt: Date.now() }, {
+      date: body.date, usage, counts, materialCost, sizeCosts, note: String(body.note || '')
+    }),
+    extra: { usageWarnings }
+  };
+}
+function buildSale(body, existing) {
+  if (!validDate(body.date)) return { error: 'তারিখ ঠিকমতো দিন।' };
+  if (!SIZE_KEYS.includes(body.size)) return { error: 'সাইজ বেছে নিন।' };
+  const qty = Math.floor(Number(body.qty) || 0);
+  const price = round2(body.price);
+  if (!(qty > 0)) return { error: 'পিস সংখ্যা দিন।' };
+  if (!(price >= 0)) return { error: 'প্রতি পিসের দাম দিন।' };
+  // Warn (but allow) when the sale would push finished stock below zero.
+  const stockBefore = finishedStock(existing ? existing.id : null);
+  const stockWarning = qty > stockBefore[body.size];
+  const entry = Object.assign(existing || { id: id(), createdAt: Date.now() }, {
+    date: body.date, size: body.size, qty, price, total: round2(qty * price),
+    payment: body.payment === 'due' ? 'due' : 'cash',
+    buyer: String(body.buyer || '')
+  });
+  return { entry, extra: { stockWarning, stockAfter: stockBefore[body.size] - qty } };
+}
+function buildExpense(body, existing) {
+  const amount = round2(body.amount);
+  if (!validDate(body.date)) return { error: 'তারিখ ঠিকমতো দিন।' };
+  if (!String(body.category || '').trim()) return { error: 'খরচের খাত বেছে নিন।' };
+  if (!(amount > 0)) return { error: 'টাকার পরিমাণ দিন।' };
+  return {
+    entry: Object.assign(existing || { id: id(), createdAt: Date.now() }, {
+      date: body.date, category: String(body.category).trim(),
+      description: String(body.description || ''), amount
+    })
+  };
+}
+// Generic CRUD for one entry collection (owner-only; auth checked by caller).
+function crud(collection, build) {
+  return {
+    list(res, url) {
+      let list = db[collection].slice();
+      const month = url.searchParams.get('month');
+      if (month) {
+        if (!validMonth(month)) return err(res, 400, 'মাস ঠিকমতো দিন (YYYY-MM)।');
+        list = list.filter(x => x.date.startsWith(month));
+      }
+      list.sort((a, b) => (b.date.localeCompare(a.date)) || (b.createdAt - a.createdAt));
+      return send(res, 200, { ok: true, entries: list });
+    },
+    create(res, body) {
+      const r = build(body, null);
+      if (r.error) return err(res, 400, r.error);
+      db[collection].push(r.entry);
+      saveDb();
+      return send(res, 200, Object.assign({ ok: true, entry: r.entry }, r.extra || {}));
+    },
+    update(res, entryId, body) {
+      const existing = db[collection].find(x => x.id === entryId);
+      if (!existing) return err(res, 404, 'এন্ট্রি পাওয়া যায়নি।');
+      const r = build(body, existing);
+      if (r.error) return err(res, 400, r.error);
+      saveDb();
+      return send(res, 200, Object.assign({ ok: true, entry: r.entry }, r.extra || {}));
+    },
+    remove(res, entryId) {
+      const before = db[collection].length;
+      db[collection] = db[collection].filter(x => x.id !== entryId);
+      if (db[collection].length === before) return err(res, 404, 'এন্ট্রি পাওয়া যায়নি।');
+      saveDb();
+      return send(res, 200, { ok: true });
+    }
+  };
+}
+const MODULES = {
+  purchases: crud('purchases', buildPurchase),
+  productions: crud('productions', buildProduction),
+  sales: crud('sales', buildSale),
+  expenses: crud('expenses', buildExpense)
+};
+
+// ---------- API ----------
+async function api(req, res, url) {
+  const p = url.pathname;
+  const method = req.method;
+  const body = (method === 'POST' || method === 'PUT') ? await readBody(req) : {};
+  const sess = currentSession(req);
+  const needAuth = () => { if (!sess) { err(res, 401, 'লগইন সেশন শেষ হয়ে গেছে। আবার লগইন করুন।'); return true; } return false; };
+
+  // ----- auth (single owner; first account is created on first run) -----
+  if (p === '/api/auth/state' && method === 'GET') {
+    return send(res, 200, { ok: true, hasAccount: db.accounts.length > 0, user: sess ? publicAccount(sess.account) : null, smtpConfigured: smtpConfigured(), sizes: SIZES });
+  }
+  if (p === '/api/auth/register' && method === 'POST') {
+    if (db.accounts.length > 0) return err(res, 403, 'মালিকের অ্যাকাউন্ট তৈরি হয়ে গেছে।');
+    const { identifier, kind } = normalizeIdentifier(body.identifier);
+    if (!body.name || !identifier || !body.password || String(body.password).length < 6)
+      return err(res, 400, 'নাম, মোবাইল/Gmail এবং কমপক্ষে ৬ অক্ষরের পাসওয়ার্ড দিন।');
+    const a = Object.assign({ id: id(), name: String(body.name).trim(), identifier, kind, isActive: true, createdAt: Date.now() }, newAccountPassword(body.password));
+    db.accounts.push(a);
+    const token = startSession(a);
+    saveDb();
+    return send(res, 200, { ok: true, user: publicAccount(a) }, sessionCookie(token));
+  }
+  if (p === '/api/auth/login' && method === 'POST') {
+    const { identifier } = normalizeIdentifier(body.identifier);
+    const a = db.accounts.find(x => x.identifier === identifier);
+    if (!a || !checkPassword(a, body.password || '')) return err(res, 401, 'মোবাইল/Gmail বা পাসওয়ার্ড মেলেনি।');
+    if (!a.isActive) return err(res, 403, 'এই অ্যাকাউন্টটি নিষ্ক্রিয় করা হয়েছে।');
+    const token = startSession(a);
+    saveDb();
+    return send(res, 200, { ok: true, user: publicAccount(a) }, sessionCookie(token));
+  }
+  if (p === '/api/auth/logout' && method === 'POST') {
+    if (sess) db.sessions = db.sessions.filter(s => s.token !== sess.token);
+    saveDb();
+    return send(res, 200, { ok: true }, { 'Set-Cookie': 'sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax' });
+  }
+  if (p === '/api/auth/request-reset' && method === 'POST') {
+    const { identifier, kind } = normalizeIdentifier(body.identifier);
+    const a = db.accounts.find(x => x.identifier === identifier);
+    if (!a) return send(res, 200, { ok: true, status: 'not_found' });
+    if (kind === 'mobile') return send(res, 200, { ok: true, status: 'sms_unavailable' });
+    if (!smtpConfigured()) return send(res, 200, { ok: true, status: 'smtp_not_configured' });
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    db.resets = db.resets.filter(r => r.accountId !== a.id);
+    db.resets.push({ id: id(), accountId: a.id, codeHash: sha256(code), expiresAt: Date.now() + 10 * 60 * 1000, attempts: 0 });
+    saveDb();
+    try { await sendResetEmail(a.identifier, code); }
+    catch (e) { return send(res, 200, { ok: true, status: 'send_failed' }); }
+    return send(res, 200, { ok: true, status: 'sent' });
+  }
+  if (p === '/api/auth/reset' && method === 'POST') {
+    const { identifier } = normalizeIdentifier(body.identifier);
+    const a = db.accounts.find(x => x.identifier === identifier);
+    const r = a && db.resets.find(x => x.accountId === a.id);
+    if (!a || !r) return err(res, 400, 'আগে রিকভারি কোড চান।');
+    if (r.expiresAt < Date.now()) { db.resets = db.resets.filter(x => x.id !== r.id); saveDb(); return err(res, 400, 'কোডের মেয়াদ শেষ হয়ে গেছে। আবার কোড চান।'); }
+    if (r.attempts >= 5) return err(res, 400, 'বেশি বার ভুল কোড দেওয়া হয়েছে। আবার কোড চান।');
+    if (sha256(String(body.code || '').trim()) !== r.codeHash) {
+      r.attempts++; saveDb(); return err(res, 400, 'কোড মেলেনি। আবার চেষ্টা করুন।');
+    }
+    if (!body.newPassword || String(body.newPassword).length < 6) return err(res, 400, 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
+    Object.assign(a, newAccountPassword(body.newPassword));
+    db.resets = db.resets.filter(x => x.accountId !== a.id);
+    db.sessions = db.sessions.filter(s => s.accountId !== a.id);
+    const token = startSession(a);
+    saveDb();
+    return send(res, 200, { ok: true, user: publicAccount(a) }, sessionCookie(token));
+  }
+  if (p === '/api/auth/change-password' && method === 'POST') {
+    if (needAuth()) return;
+    const a = sess.account;
+    if (!checkPassword(a, body.currentPassword || '')) return err(res, 400, 'বর্তমান পাসওয়ার্ড মেলেনি।');
+    if (!body.newPassword || String(body.newPassword).length < 6) return err(res, 400, 'নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।');
+    Object.assign(a, newAccountPassword(body.newPassword));
+    db.sessions = db.sessions.filter(s => s.accountId !== a.id || s.token === sess.token);
+    saveDb();
+    return send(res, 200, { ok: true });
+  }
+
+  // everything below needs login
+  if (needAuth()) return;
+
+  // ----- entry modules -----
+  const mm = p.match(/^\/api\/(purchases|productions|sales|expenses)(?:\/([^/]+))?$/);
+  if (mm) {
+    const mod = MODULES[mm[1]];
+    if (!mm[2] && method === 'GET') return mod.list(res, url);
+    if (!mm[2] && method === 'POST') return mod.create(res, body);
+    if (mm[2] && method === 'PUT') return mod.update(res, mm[2], body);
+    if (mm[2] && method === 'DELETE') return mod.remove(res, mm[2]);
+    return err(res, 404, 'পাওয়া যায়নি।');
+  }
+
+  // ----- stock registers (computed) -----
+  if (p === '/api/stock' && method === 'GET') {
+    const fin = finishedStats();
+    const finished = {};
+    for (const k of SIZE_KEYS) {
+      finished[k] = { label: SIZES[k].label, price: SIZES[k].price, produced: fin[k].produced, sold: fin[k].sold, stock: fin[k].stock, avgUnitCost: fin[k].avgUnitCost };
+    }
+    return send(res, 200, { ok: true, raw: rawStockList(), finished });
+  }
+
+  // ----- dashboard (all figures computed server-side) -----
+  if (p === '/api/dashboard' && method === 'GET') {
+    const today = url.searchParams.get('today') || '';
+    const month = url.searchParams.get('month') || today.slice(0, 7);
+    if (!validDate(today) || !validMonth(month)) return err(res, 400, 'তারিখ/মাস ঠিকমতো দিন।');
+    const t = sumSales(db.sales.filter(x => x.date === today));
+    const fin = finishedStats();
+    const finished = {};
+    for (const k of SIZE_KEYS) finished[k] = { label: SIZES[k].label, price: SIZES[k].price, stock: fin[k].stock, avgUnitCost: fin[k].avgUnitCost };
+    // today's production, per size
+    const todayProduction = { small: 0, large: 0, jar: 0, total: 0 };
+    for (const p of db.productions) {
+      if (p.date !== today) continue;
+      for (const k of SIZE_KEYS) { todayProduction[k] += p.counts[k] || 0; todayProduction.total += p.counts[k] || 0; }
+    }
+    // per-pack all-time figures: stock, production, sales, and that pack's
+    // own profit (its sales − its COGS; general খরচ is NOT split per pack)
+    const packs = {};
+    for (const k of SIZE_KEYS) {
+      const soldAmount = round2(db.sales.filter(x => x.size === k).reduce((s, x) => s + x.total, 0));
+      const cogs = round2(fin[k].sold * fin[k].avgUnitCostRaw);
+      packs[k] = {
+        label: SIZES[k].label, price: SIZES[k].price,
+        stock: fin[k].stock, produced: fin[k].produced,
+        soldPieces: fin[k].sold, soldAmount, cogs,
+        profit: round2(soldAmount - cogs), avgUnitCost: fin[k].avgUnitCost
+      };
+    }
+    // recent entries across all four kinds, newest first
+    const recent = [
+      ...db.purchases.map(e => ({ kind: 'purchase', ...e })),
+      ...db.productions.map(e => ({ kind: 'production', ...e })),
+      ...db.sales.map(e => ({ kind: 'sale', ...e })),
+      ...db.expenses.map(e => ({ kind: 'expense', ...e }))
+    ].sort((a, b) => (b.createdAt - a.createdAt) || b.date.localeCompare(a.date)).slice(0, 30);
+    return send(res, 200, {
+      ok: true,
+      sizes: SIZES,
+      today: { date: today, salesAmount: t.amount, salesPieces: t.pieces, production: todayProduction },
+      month: Object.assign({ month }, monthFigures(month)),
+      finished,
+      packs,
+      recent,
+      raw: rawStockList()
+    });
+  }
+
+  // ----- daily view: that day's production / sales / closing stock -----
+  if (p === '/api/daily' && method === 'GET') {
+    const date = url.searchParams.get('date') || '';
+    if (!validDate(date)) return err(res, 400, 'তারিখ ঠিকমতো দিন।');
+    const bySize = {};
+    for (const k of SIZE_KEYS) {
+      let producedDay = 0, producedUpTo = 0;
+      for (const pr of db.productions) {
+        if (pr.date === date) producedDay += pr.counts[k] || 0;
+        if (pr.date <= date) producedUpTo += pr.counts[k] || 0;
+      }
+      let soldDayPieces = 0, soldDayAmount = 0, soldUpTo = 0;
+      for (const s of db.sales) {
+        if (s.size !== k) continue;
+        if (s.date === date) { soldDayPieces += s.qty; soldDayAmount += s.total; }
+        if (s.date <= date) soldUpTo += s.qty;
+      }
+      bySize[k] = {
+        label: SIZES[k].label, price: SIZES[k].price,
+        produced: producedDay, soldPieces: soldDayPieces,
+        soldAmount: round2(soldDayAmount), closingStock: producedUpTo - soldUpTo
+      };
+    }
+    return send(res, 200, { ok: true, date, bySize });
+  }
+
+  // ----- monthly report (all figures computed server-side) -----
+  if (p === '/api/report' && method === 'GET') {
+    const month = url.searchParams.get('month') || '';
+    if (!validMonth(month)) return err(res, 400, 'মাস ঠিকমতো দিন (YYYY-MM)।');
+    const f = monthFigures(month);
+    const sales = db.sales.filter(x => x.date.startsWith(month));
+    const fin = finishedStats();
+    const bySize = {};
+    for (const k of SIZE_KEYS) {
+      const list = sales.filter(x => x.size === k);
+      const pieces = list.reduce((s, x) => s + x.qty, 0);
+      const amount = round2(list.reduce((s, x) => s + x.total, 0));
+      const cogs = round2(pieces * fin[k].avgUnitCostRaw);
+      bySize[k] = { label: SIZES[k].label, pieces, amount, cogs, profit: round2(amount - cogs) };
+    }
+    const dayMap = {};
+    for (const s of sales) {
+      if (!dayMap[s.date]) dayMap[s.date] = { date: s.date, amount: 0, pieces: 0 };
+      dayMap[s.date].amount = round2(dayMap[s.date].amount + s.total);
+      dayMap[s.date].pieces += s.qty;
+    }
+    const daily = Object.values(dayMap).sort((a, b) => a.date.localeCompare(b.date));
+    return send(res, 200, { ok: true, month, sizes: SIZES, figures: f, bySize, daily });
+  }
+
+  return err(res, 404, 'পাওয়া যায়নি।');
+}
+function startSession(account) {
+  const token = crypto.randomBytes(32).toString('hex');
+  db.sessions = db.sessions.filter(s => s.expiresAt > Date.now());
+  db.sessions.push({ token, accountId: account.id, expiresAt: Date.now() + SESSION_MS });
+  return token;
+}
+function sessionCookie(token) {
+  return { 'Set-Cookie': `sid=${token}; Path=/; Max-Age=${SESSION_MS / 1000}; HttpOnly; SameSite=Lax` };
+}
+
+// ---------- static / PWA ----------
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json' };
+function serveStatic(req, res, url) {
+  let rel = url.pathname === '/' ? '/index.html' : url.pathname;
+  const file = path.normalize(path.join(PUBLIC_DIR, rel));
+  if (!file.startsWith(PUBLIC_DIR) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    // SPA fallback
+    const idx = path.join(PUBLIC_DIR, 'index.html');
+    res.writeHead(200, { 'Content-Type': MIME['.html'] });
+    return res.end(fs.readFileSync(idx));
+  }
+  const ext = path.extname(file);
+  const headers = { 'Content-Type': MIME[ext] || 'application/octet-stream' };
+  if (path.basename(file) === 'sw.js') headers['Cache-Control'] = 'no-cache';
+  res.writeHead(200, headers);
+  res.end(fs.readFileSync(file));
+}
+
+async function handler(req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  try {
+    if (url.pathname.startsWith('/api/')) {
+      await ensureDb();
+      await api(req, res, url);
+      if (USE_PG) {
+        // Mutations queue their PostgreSQL write via setImmediate; on a
+        // serverless platform the instance may freeze as soon as the
+        // response ends, so let the queued write land before returning.
+        await new Promise(r => setImmediate(r));
+        await pgSaveChain;
+      }
+    } else serveStatic(req, res, url);
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) err(res, 500, 'সার্ভারে সমস্যা হয়েছে।');
+  }
+}
+
+// Serverless entry point: api/index.js re-exports this handler for Vercel,
+// and netlify/functions/app.js adapts it for Netlify.
+// Importing this module has no side effects (no port, no database, no disk).
+module.exports = handler;
+
+// Standalone mode (`npm start` — Netlify-local, Render, VPS, Docker): listen.
+if (require.main === module) {
+  const server = http.createServer(handler);
+  ensureDb().then(() => {
+    server.listen(PORT, '0.0.0.0', () =>
+      console.log(`শক্তির বাজার — হিসাব চলছে: http://localhost:${PORT}${USE_PG ? ' (PostgreSQL)' : ''}`));
+  }).catch(e => {
+    console.error('ডেটাবেসে যুক্ত হতে সমস্যা হয়েছে / Could not connect to the database:', e.message);
+    process.exit(1);
+  });
+  // On shutdown, let any queued Postgres write land.
+  for (const sig of ['SIGTERM', 'SIGINT']) {
+    process.on(sig, () => {
+      if (USE_PG) pgSaveChain.then(() => process.exit(0), () => process.exit(0));
+      else process.exit(0);
+    });
+  }
+}

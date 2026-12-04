@@ -1,0 +1,39 @@
+# Netlify deployment for the শক্তির বাজার — হিসাব (accounts) app.
+#
+# Same recipe as the madrasa management app: the app is a Node (req, res)
+# handler (server.js). Netlify runs it as a single function
+# (netlify/functions/app.js, a thin adapter around the shared handler)
+# behind an /api/* rewrite, while public/ is published as static files
+# and served directly by the CDN.
+#
+# Dashboard settings (imported automatically from this file):
+#   Build command:      npm install
+#   Publish directory:  public
+#   Functions directory: netlify/functions
+#   Environment:        DATABASE_URL=<Neon pooled connection string>
+#                       (optional SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASS/
+#                        SMTP_FROM for email password recovery)
+[build]
+  command = "npm install"
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions]
+  included_files = ["public/**"]
+  external_node_modules = ["pg"]
+
+# App API -> function. These redirects are NOT forced, and Netlify serves
+# an existing static file before applying a redirect rule, so /index.html,
+# /app.js, /styles.css, /sw.js, /manifest.json and /icons/* are always
+# served straight from the CDN (the PWA stays installable); only paths
+# with no matching file fall through to a rule.
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/app/api/:splat"
+  status = 200
+
+# SPA fallback for any other unknown path.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200

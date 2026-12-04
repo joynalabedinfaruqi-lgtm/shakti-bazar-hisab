@@ -1,0 +1,38 @@
+# Render Blueprint — শক্তির বাজার — হিসাব অ্যাপ (free plan, no credit card)
+#
+# How to use:
+#   1. Create a free PostgreSQL project at https://neon.tech (no card needed)
+#      and copy its connection string.
+#   2. Push this repo to GitHub, then in Render: New + -> Blueprint ->
+#      select the repo. Render creates the web service from this file.
+#   3. In the Render dashboard, set DATABASE_URL to the Neon connection
+#      string (and the SMTP_* values if email password recovery is wanted).
+#
+# IMPORTANT: Do NOT use a Render free PostgreSQL instance for this app —
+# Render deletes free databases 30 days after creation. Neon’s free plan
+# has no such expiry, so all accounts data stays in Neon.
+#
+# Note: Render free web services spin down after ~15 minutes without
+# traffic; the next visit takes about a minute to wake the app.
+services:
+  - type: web
+    name: shakti-bazar-accounts
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      # Neon connection string — paste it in the Render dashboard.
+      - key: DATABASE_URL
+        sync: false
+      # Optional: Gmail SMTP for email password-recovery codes.
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "465"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false

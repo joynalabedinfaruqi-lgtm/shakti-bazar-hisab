@@ -1,0 +1,17 @@
+services:
+  madrasa:
+    build: .
+    container_name: shakti-accounts
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: "8080"
+      DATA_DIR: /app/data
+    ports:
+      - "127.0.0.1:8080:8080"   # only local — nginx in front provides HTTPS
+    volumes:
+      - madrasa-data:/app/data
+
+volumes:
+  madrasa-data:
