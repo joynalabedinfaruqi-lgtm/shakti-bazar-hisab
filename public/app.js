@@ -42,7 +42,7 @@ const ICONS = {
 };
 const icon = (name, size = 22) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
-let state = { user: null, sizes: null, tab: 'home', buyMonth: monthStr(), prodMonth: monthStr(), saleMonth: monthStr(), expMonth: monthStr(), reportMonth: monthStr(), orderFilter: 'all', custQuery: '' };
+let state = { user: null, sizes: null, tab: 'home', buyMonth: monthStr(), prodMonth: monthStr(), saleMonth: monthStr(), expMonth: monthStr(), reportMonth: monthStr(), orderFilter: 'all', custQuery: '', saleView: 'sales' };
 const sizeLabel = k => (state.sizes && state.sizes[k] ? state.sizes[k].label : k);
 const sizePrice = k => (state.sizes && state.sizes[k] ? state.sizes[k].price : 0);
 
@@ -237,7 +237,7 @@ function recentDesc(e) {
     const due = Math.max(0, (Number(e.total) || 0) - (Number(e.paid) || 0));
     return { title: `অর্ডার: ${esc(e.name)}`, sub: `${orderItemsText(e)} • ${due > 0 ? 'বাকি ' + money(due) : 'নগদ'} • ${dateLabel(e.date)}`, amount: money(e.total) };
   }
-  return { title: `খরচ: ${esc(e.category)}`, sub: `${esc(e.description) || '—'} • ${dateLabel(e.date)}`, amount: money(e.amount) };
+  return { title: `খরচ: ${esc(e.category)}`, sub: `${e.description ? 'নোট: ' + esc(e.description) : '—'} • ${dateLabel(e.date)}`, amount: money(e.amount) };
 }
 const orderItemsText = o => (o.items || []).map(it => `${sizeLabel(it.size)} ×${bn(it.qty)}`).join(' • ');
 function openEntryForm(e) {
@@ -417,32 +417,41 @@ async function renderSale() {
   const sTotal = sEntries.reduce((s, e) => s + e.total, 0);
   const sPieces = sEntries.reduce((s, e) => s + e.qty, 0);
   const eTotal = eEntries.reduce((s, e) => s + e.amount, 0);
+  const v = state.saleView;
   shell(`
   <div class="pad barewrap">
-    <div class="page-title">বিক্রি</div>
-    <div class="page-sub">বিক্রির হিসাব আর অন্যান্য খরচ</div>
+    <div class="page-title">বিক্রি ও খরচ</div>
+    <div class="page-sub">বিক্রি আর অন্যান্য খরচ — দুটো আলাদা অপশন</div>
+    <div class="seg" id="sale-seg">
+      <button data-v="sales" class="${v === 'sales' ? 'active' : ''}">বিক্রি</button>
+      <button data-v="expenses" class="${v === 'expenses' ? 'active' : ''}">অন্যান্য খরচ</button>
+    </div>
+    ${v === 'sales' ? `
     <button class="btn" id="sale-add">${icon('cart', 19)} বিক্রি যোগ করুন</button>
-
     <div class="sec-label">বিক্রির তালিকা</div>
     <div class="card">
       <label>মাস</label><input type="month" id="sale-month" value="${state.saleMonth}">
       <div class="kv total"><span>${monthLabel(state.saleMonth)} — মোট বিক্রি</span><b>${bn(sPieces)} পিস • ${money(sTotal)}</b></div>
       ${entryListHtml(sEntries)}
-    </div>
-
-    <div class="sec-label">অন্যান্য খরচ</div>
+    </div>` : `
+    <button class="btn" id="exp-add">${icon('wallet', 19)} খরচ যোগ করুন</button>
+    <div class="sec-label">অন্যান্য খরচের তালিকা</div>
     <div class="card">
       <label>মাস</label><input type="month" id="exp-month" value="${state.expMonth}">
       <div class="kv total"><span>${monthLabel(state.expMonth)} — মোট খরচ</span><b>${money(eTotal)}</b></div>
       ${entryListHtml(eEntries)}
-      <button class="btn ghost sm mt" id="exp-add">${icon('wallet', 18)} খরচ যোগ করুন</button>
-    </div>
+    </div>`}
   </div>`);
-  $('#sale-add').onclick = () => saleForm();
-  $('#exp-add').onclick = () => expenseForm();
-  $('#sale-month').onchange = () => { state.saleMonth = $('#sale-month').value || monthStr(); refresh(); };
-  $('#exp-month').onchange = () => { state.expMonth = $('#exp-month').value || monthStr(); refresh(); };
-  wireEntryList([...sEntries, ...eEntries]);
+  document.querySelectorAll('#sale-seg button').forEach(b => b.onclick = () => { state.saleView = b.dataset.v; refresh(); });
+  if (v === 'sales') {
+    $('#sale-add').onclick = () => saleForm();
+    $('#sale-month').onchange = () => { state.saleMonth = $('#sale-month').value || monthStr(); refresh(); };
+    wireEntryList(sEntries);
+  } else {
+    $('#exp-add').onclick = () => expenseForm();
+    $('#exp-month').onchange = () => { state.expMonth = $('#exp-month').value || monthStr(); refresh(); };
+    wireEntryList(eEntries);
+  }
 }
 
 // ---- অর্ডার: customer order book + customer list ----
@@ -690,13 +699,14 @@ function expenseForm(e = null) {
     ${modalHead(e ? 'খরচ বদলান' : 'খরচ যোগ করুন')}
     <label>তারিখ</label><input type="date" id="ef-date" value="${e ? e.date : todayStr()}">
     <label>খাত</label><select id="ef-cat">${EXPENSE_CATS.map(c => `<option ${e && e.category === c ? 'selected' : ''}>${c}</option>`).join('')}</select>
-    <label>বিবরণ (না দিলেও চলবে)</label><input id="ef-desc" value="${e ? esc(e.description) : ''}">
+    <label>নোট — কোন খাতে খরচ হয়েছে</label><input id="ef-desc" placeholder="যেমন: বাজারে যাওয়ার রিকশা ভাড়া" value="${e ? esc(e.description) : ''}">
     <label>টাকা (৳)</label><input id="ef-amount" type="number" min="0" step="any" inputmode="decimal" placeholder="০" value="${e ? e.amount : ''}">
     <div id="ef-err"></div>
     <button class="btn mt" id="ef-save">সংরক্ষণ করুন</button>`);
   wireModalClose(bg);
   $('#ef-save').onclick = async () => {
     const body = { date: $('#ef-date').value, category: $('#ef-cat').value, description: $('#ef-desc').value, amount: Number($('#ef-amount').value) };
+    if (!body.description.trim()) { $('#ef-err').innerHTML = '<div class="err">নোট লিখুন — কোন খাতে খরচ হয়েছে।</div>'; return; }
     try {
       await api(e ? `/api/expenses/${e.id}` : '/api/expenses', { method: e ? 'PUT' : 'POST', body });
       closeModal(); toast('সংরক্ষণ হয়েছে'); refresh();

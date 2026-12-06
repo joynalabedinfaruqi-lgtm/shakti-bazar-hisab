@@ -606,11 +606,12 @@ function buildExpense(body, existing) {
   const amount = round2(body.amount);
   if (!validDate(body.date)) return { error: 'তারিখ ঠিকমতো দিন।' };
   if (!String(body.category || '').trim()) return { error: 'খরচের খাত বেছে নিন।' };
+  if (!String(body.description || '').trim()) return { error: 'নোট লিখুন — কোন খাতে খরচ হয়েছে।' };
   if (!(amount > 0)) return { error: 'টাকার পরিমাণ দিন।' };
   return {
     entry: Object.assign(existing || { id: id(), createdAt: Date.now() }, {
       date: body.date, category: String(body.category).trim(),
-      description: String(body.description || ''), amount
+      description: String(body.description).trim(), amount
     })
   };
 }
@@ -802,7 +803,7 @@ function exportSheets(today) {
         orderPayState(o) === 'cash' ? 'নগদ' : orderPayState(o) === 'partial' ? 'আংশিক' : 'বাকি',
         o.status === 'delivered' ? 'ডেলিভারি হয়েছে' : 'ডেলিভারি বাকি']) },
     { name: 'খরচ', widths: [13, 16, 34, 13], rows: table(
-      ['তারিখ', 'খাত', 'বিবরণ', 'টাকা (৳)'],
+      ['তারিখ', 'খাত', 'নোট (কোন খাতে খরচ হয়েছে)', 'টাকা (৳)'],
       db.expenses, e => [e.date, e.category, e.description || '', e.amount]) }
   ];
 }
