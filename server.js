@@ -101,12 +101,16 @@ function loadDb() {
 // bursts of mutations collapse into consistent, in-order saves.
 function pgPersist() {
   pgSaveChain = pgSaveChain.then(async () => {
-    const doc = JSON.stringify(db);
-    await pgPool.query(
-      `INSERT INTO app_state (id, doc) VALUES (1, $1::jsonb)
-       ON CONFLICT (id) DO UPDATE SET doc = EXCLUDED.doc, updated_at = now()`,
-      [doc]
-    );
+    const sql = `INSERT INTO app_state (id, doc) VALUES (1, $1::jsonb)
+       ON CONFLICT (id) DO UPDATE SET doc = EXCLUDED.doc, updated_at = now()`;
+    try {
+      await pgPool.query(sql, [JSON.stringify(db)]);
+    } catch (e) {
+      // One retry with a fresh snapshot: a Neon cold-start hiccup on the
+      // first attempt must not silently drop a whole write.
+      console.error('Postgres save failed (retrying once):', e.message);
+      await pgPool.query(sql, [JSON.stringify(db)]);
+    }
   }).catch(e => console.error('Postgres save failed:', e.message));
   return pgSaveChain;
 }
@@ -912,10 +916,38 @@ async function api(req, res, url) {
 
   // ----- customer book (one record per mobile number; totals from orders) -----
   if (p === '/api/customers' && method === 'GET') {
-    const list = db.customers.map(c => {
-      const os = db.orders.filter(o => String(o.phone || '').replace(/\D/g, '') === c.phoneKey);
+    // The book is DERIVED from the orders: any mobile number with at least
+    // one order is a customer, even if its stored record is missing (data
+    // written before the customer book existed, or a record lost in a
+    // whole-document save race). Stored records only contribute id/name/
+    // address freshness; totals always come from the orders themselves.
+    const byKey = new Map();
+    for (const c of db.customers) {
+      byKey.set(c.phoneKey, { id: c.id, name: c.name, phone: c.phone, address: c.address || '' });
+    }
+    let healed = false;
+    const chronological = db.orders.slice().sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    for (const o of chronological) {
+      const key = String(o.phone || '').replace(/\D/g, '');
+      if (!key) continue;
+      let rec = byKey.get(key);
+      if (!rec) {
+        rec = { id: null, name: o.name, phone: o.phone, address: o.address || '' };
+        byKey.set(key, rec);
+      } else {
+        if (o.name) rec.name = o.name;
+        if (o.phone) rec.phone = o.phone;
+        if (o.address) rec.address = o.address;
+      }
+      // Self-heal: write back a stored record for any order that lacks one,
+      // so the book stays complete for every other reader of the data.
+      if (!db.customers.some(c => c.phoneKey === key)) { upsertCustomer(o); healed = true; }
+    }
+    if (healed) saveDb();
+    const list = [...byKey.entries()].map(([key, rec]) => {
+      const os = db.orders.filter(o => String(o.phone || '').replace(/\D/g, '') === key);
       return {
-        id: c.id, name: c.name, phone: c.phone, address: c.address || '',
+        id: rec.id, name: rec.name, phone: rec.phone, address: rec.address || '',
         orderCount: os.length,
         totalOrdered: round2(os.reduce((s, o) => s + o.total, 0)),
         totalDue: round2(os.reduce((s, o) => s + orderDue(o), 0))
