@@ -78,7 +78,9 @@ function emptyDb() {
     purchases: [],   // {id,date,item,qty,unit,amount,note,createdAt}  কেনা (কাঁচামাল/প্যাকেজিং স্টক ইন)
     productions: [], // {id,date,usage:[{item,qty}],counts:{small,large,jar},materialCost,sizeCosts:{size:unitCost|null},note,createdAt}
     sales: [],       // {id,date,size,qty,price,total,payment:'cash'|'due',buyer,createdAt}
-    expenses: []     // {id,date,category,description,amount,createdAt}  অন্যান্য খরচ
+    expenses: [],    // {id,date,category,description,amount,createdAt}  অন্যান্য খরচ
+    orders: [],      // {id,date,name,phone,address,items:[{size,qty,price,lineTotal}],total,paid,status:'pending'|'delivered',payments:[{amount,date,at}],createdAt}  কাস্টমার অর্ডার খাতা
+    customers: []    // {id,phoneKey,name,phone,address,createdAt,updatedAt}  কাস্টমার খাতা — অর্ডার সেভ হলেই ফোন নম্বর ধরে আপডেট হয়
   };
 }
 let db;
@@ -473,6 +475,129 @@ function buildSale(body, existing) {
   });
   return { entry, extra: { stockWarning, stockAfter: stockBefore[body.size] - qty } };
 }
+// ---------- কাস্টমার অর্ডার (order book) ----------
+// An order is one customer buying one or more SKUs: each pack size is its
+// own SKU (২০/-/৩০/-/৯৯/-), stored as line items [{size,qty,price,lineTotal}].
+// total = Σ line totals, always computed here. paid tracks how much of the
+// total has been received (নগদ = full, বাকি = 0, আংশিক = in between); later
+// বাকি payments are appended to the order's payments log via /payments.
+function orderDue(o) { return round2((Number(o.total) || 0) - (Number(o.paid) || 0)); }
+function orderPayState(o) {
+  const paid = Number(o.paid) || 0, total = Number(o.total) || 0;
+  return paid >= total ? 'cash' : paid > 0 ? 'partial' : 'due';
+}
+function orderView(o) { return Object.assign({}, o, { due: orderDue(o), payment: orderPayState(o) }); }
+function orderItemsText(o) {
+  return (o.items || []).map(it => `${SIZES[it.size] ? SIZES[it.size].label : it.size} ×${it.qty}`).join(', ');
+}
+function buildOrder(body, existing) {
+  if (!validDate(body.date)) return { error: 'তারিখ ঠিকমতো দিন।' };
+  const name = String(body.name || '').trim();
+  if (!name) return { error: 'কাস্টমারের নাম দিন।' };
+  const phoneDigits = String(body.phone || '').replace(/\D/g, '');
+  if (phoneDigits.length < 10) return { error: 'সঠিক মোবাইল নম্বর দিন।' };
+  // Line items: body.items is the normal shape; a lone body.size/qty is
+  // accepted too and becomes a single line.
+  let rawItems = Array.isArray(body.items) ? body.items : [];
+  if (!rawItems.length && body.size) rawItems = [{ size: body.size, qty: body.qty, price: body.price }];
+  const bySize = {};
+  for (const line of rawItems) {
+    if (!line || !SIZE_KEYS.includes(line.size)) return { error: 'প্যাক বেছে নিন।' };
+    const qty = Math.floor(Number(line.qty) || 0);
+    if (qty < 0) return { error: 'পিস সংখ্যা ঋণাত্মক হতে পারে না।' };
+    if (!qty) continue;
+    let price = (line.price == null || line.price === '') ? SIZES[line.size].price : round2(line.price);
+    if (!(price >= 0)) return { error: 'প্রতি পিসের দাম দিন।' };
+    if (bySize[line.size]) { bySize[line.size].qty += qty; bySize[line.size].price = price; }
+    else bySize[line.size] = { size: line.size, qty, price };
+  }
+  const items = SIZE_KEYS.filter(k => bySize[k]).map(k => {
+    const it = bySize[k];
+    return { size: k, qty: it.qty, price: it.price, lineTotal: round2(it.qty * it.price) };
+  });
+  if (!items.length) return { error: 'অন্তত একটা প্যাকে কত পিস অর্ডার, তা দিন।' };
+  const total = round2(items.reduce((s, it) => s + it.lineTotal, 0));
+  let paid;
+  if (body.paid != null && body.paid !== '' && !isNaN(Number(body.paid))) paid = round2(body.paid);
+  else if (body.payment === 'cash') paid = total;
+  else if (body.payment === 'partial') return { error: 'আংশিক টাকার পরিমাণ দিন।' };
+  else paid = existing ? Math.min(Number(existing.paid) || 0, total) : 0;
+  paid = Math.max(0, Math.min(paid, total));
+  const status = ['pending', 'delivered'].includes(body.status) ? body.status : (existing ? existing.status : 'pending');
+  return {
+    entry: Object.assign(existing || { id: id(), createdAt: Date.now(), payments: [] }, {
+      date: body.date, name, phone: String(body.phone).trim(), address: String(body.address || '').trim(),
+      items, total, paid, status
+    })
+  };
+}
+// Keep the customer book current: one record per mobile number, refreshed
+// with the name/address from the latest order saved for that number.
+function upsertCustomer(order) {
+  const key = String(order.phone || '').replace(/\D/g, '');
+  if (!key) return;
+  let c = db.customers.find(x => x.phoneKey === key);
+  if (!c) {
+    c = { id: id(), phoneKey: key, createdAt: Date.now() };
+    db.customers.push(c);
+  }
+  c.name = order.name;
+  c.phone = order.phone;
+  if (order.address) c.address = order.address;
+  if (c.address === undefined) c.address = '';
+  c.updatedAt = Date.now();
+}
+const ordersModule = {
+  list(res, url) {
+    let list = db.orders.slice();
+    const month = url.searchParams.get('month');
+    if (month) {
+      if (!validMonth(month)) return err(res, 400, 'মাস ঠিকমতো দিন (YYYY-MM)।');
+      list = list.filter(x => x.date.startsWith(month));
+    }
+    list.sort((a, b) => (b.date.localeCompare(a.date)) || (b.createdAt - a.createdAt));
+    return send(res, 200, { ok: true, entries: list.map(orderView) });
+  },
+  create(res, body) {
+    const r = buildOrder(body, null);
+    if (r.error) return err(res, 400, r.error);
+    db.orders.push(r.entry);
+    upsertCustomer(r.entry);
+    saveDb();
+    return send(res, 200, { ok: true, entry: orderView(r.entry) });
+  },
+  update(res, entryId, body) {
+    const existing = db.orders.find(x => x.id === entryId);
+    if (!existing) return err(res, 404, 'অর্ডার পাওয়া যায়নি।');
+    const r = buildOrder(body, existing);
+    if (r.error) return err(res, 400, r.error);
+    upsertCustomer(r.entry);
+    saveDb();
+    return send(res, 200, { ok: true, entry: orderView(r.entry) });
+  },
+  remove(res, entryId) {
+    const before = db.orders.length;
+    db.orders = db.orders.filter(x => x.id !== entryId);
+    if (db.orders.length === before) return err(res, 404, 'অর্ডার পাওয়া যায়নি।');
+    saveDb();
+    return send(res, 200, { ok: true });
+  },
+  // Record a later payment against a বাকি/আংশিক order; never overpays.
+  pay(res, entryId, body) {
+    const o = db.orders.find(x => x.id === entryId);
+    if (!o) return err(res, 404, 'অর্ডার পাওয়া যায়নি।');
+    const amount = round2(body.amount);
+    if (!(amount > 0)) return err(res, 400, 'টাকার পরিমাণ দিন।');
+    const due = orderDue(o);
+    if (due <= 0) return err(res, 400, 'এই অর্ডারে কোনো বাকি নেই।');
+    if (amount > due) return err(res, 400, `বাকি আছে মাত্র ${due} টাকা — তার বেশি নেওয়া যাবে না।`);
+    o.paid = round2(o.paid + amount);
+    if (!Array.isArray(o.payments)) o.payments = [];
+    o.payments.push({ amount, date: validDate(body.date) ? body.date : o.date, at: Date.now() });
+    saveDb();
+    return send(res, 200, { ok: true, entry: orderView(o) });
+  }
+};
 function buildExpense(body, existing) {
   const amount = round2(body.amount);
   if (!validDate(body.date)) return { error: 'তারিখ ঠিকমতো দিন।' };
@@ -526,7 +651,8 @@ const MODULES = {
   purchases: crud('purchases', buildPurchase),
   productions: crud('productions', buildProduction),
   sales: crud('sales', buildSale),
-  expenses: crud('expenses', buildExpense)
+  expenses: crud('expenses', buildExpense),
+  orders: ordersModule
 };
 
 // ---------- Excel (.xlsx) export ----------
@@ -634,6 +760,7 @@ function exportSheets(today) {
     ['নিট লাভ (৳)', netProfit],
     ['ক্যাশ ব্যালান্স — বিক্রি − কেনা − খরচ (৳)', round2(salesAmount - purchaseTotal - expenseTotal)],
     ['বাকি পড়ে আছে (৳)', round2(db.sales.filter(x => x.payment === 'due').reduce((s, x) => s + x.total, 0))],
+    ['অর্ডারে বাকি পড়ে আছে (৳)', round2(db.orders.reduce((s, o) => s + orderDue(o), 0))],
     [],
     boldRow(['প্যাক অনুযায়ী হিসাব ও বর্তমান স্টক']),
     boldRow(['প্যাক', 'দাম (৳/পিস)', 'মোট প্রোডাকশন (পিস)', 'মোট বিক্রি (পিস)', 'বর্তমান স্টক (পিস)', 'গড় কস্টিং (৳/পিস)', 'মোট বিক্রির টাকা (৳)', 'এই প্যাকের লাভ (৳)'])
@@ -664,6 +791,12 @@ function exportSheets(today) {
     { name: 'বিক্রি', widths: [13, 16, 12, 15, 13, 9, 22], rows: table(
       ['তারিখ', 'সাইজ', 'পরিমাণ (পিস)', 'প্রতি পিস দাম (৳)', 'মোট (৳)', 'টাকা', 'ক্রেতা'],
       db.sales, s => [s.date, SIZES[s.size] ? SIZES[s.size].label : s.size, s.qty, s.price, s.total, s.payment === 'due' ? 'বাকি' : 'নগদ', s.buyer || '']) },
+    { name: 'অর্ডার', widths: [13, 22, 15, 32, 38, 11, 12, 12, 12, 11, 15], rows: table(
+      ['তারিখ', 'কাস্টমারের নাম', 'মোবাইল নম্বর', 'ঠিকানা', 'প্যাক ও পরিমাণ', 'মোট পিস', 'মোট (৳)', 'পরিশোধ (৳)', 'বাকি (৳)', 'টাকা', 'ডেলিভারি'],
+      db.orders, o => [o.date, o.name, o.phone, o.address || '', orderItemsText(o),
+        (o.items || []).reduce((s, it) => s + it.qty, 0), o.total, o.paid, orderDue(o),
+        orderPayState(o) === 'cash' ? 'নগদ' : orderPayState(o) === 'partial' ? 'আংশিক' : 'বাকি',
+        o.status === 'delivered' ? 'ডেলিভারি হয়েছে' : 'ডেলিভারি বাকি']) },
     { name: 'খরচ', widths: [13, 16, 34, 13], rows: table(
       ['তারিখ', 'খাত', 'বিবরণ', 'টাকা (৳)'],
       db.expenses, e => [e.date, e.category, e.description || '', e.amount]) }
@@ -754,7 +887,10 @@ async function api(req, res, url) {
   if (needAuth()) return;
 
   // ----- entry modules -----
-  const mm = p.match(/^\/api\/(purchases|productions|sales|expenses)(?:\/([^/]+))?$/);
+  // Later বাকি payment against one order (before the generic matcher).
+  const pm = p.match(/^\/api\/orders\/([^/]+)\/payments$/);
+  if (pm && method === 'POST') return ordersModule.pay(res, pm[1], body);
+  const mm = p.match(/^\/api\/(purchases|productions|sales|expenses|orders)(?:\/([^/]+))?$/);
   if (mm) {
     const mod = MODULES[mm[1]];
     if (!mm[2] && method === 'GET') return mod.list(res, url);
@@ -772,6 +908,20 @@ async function api(req, res, url) {
       finished[k] = { label: SIZES[k].label, price: SIZES[k].price, produced: fin[k].produced, sold: fin[k].sold, stock: fin[k].stock, avgUnitCost: fin[k].avgUnitCost };
     }
     return send(res, 200, { ok: true, raw: rawStockList(), finished });
+  }
+
+  // ----- customer book (one record per mobile number; totals from orders) -----
+  if (p === '/api/customers' && method === 'GET') {
+    const list = db.customers.map(c => {
+      const os = db.orders.filter(o => String(o.phone || '').replace(/\D/g, '') === c.phoneKey);
+      return {
+        id: c.id, name: c.name, phone: c.phone, address: c.address || '',
+        orderCount: os.length,
+        totalOrdered: round2(os.reduce((s, o) => s + o.total, 0)),
+        totalDue: round2(os.reduce((s, o) => s + orderDue(o), 0))
+      };
+    }).sort((a, b) => (b.totalDue - a.totalDue) || a.name.localeCompare(b.name, 'bn'));
+    return send(res, 200, { ok: true, customers: list });
   }
 
   // ----- dashboard (all figures computed server-side) -----
@@ -802,12 +952,22 @@ async function api(req, res, url) {
         profit: round2(soldAmount - cogs), avgUnitCost: fin[k].avgUnitCost
       };
     }
-    // recent entries across all four kinds, newest first
+    // customer orders: today's count/total, all-time outstanding বাকি,
+    // and how many orders still await delivery
+    const todayOrders = db.orders.filter(o => o.date === today);
+    const ordersInfo = {
+      todayCount: todayOrders.length,
+      todayTotal: round2(todayOrders.reduce((s, o) => s + o.total, 0)),
+      totalDue: round2(db.orders.reduce((s, o) => s + orderDue(o), 0)),
+      pendingCount: db.orders.filter(o => o.status !== 'delivered').length
+    };
+    // recent entries across all five kinds, newest first
     const recent = [
       ...db.purchases.map(e => ({ kind: 'purchase', ...e })),
       ...db.productions.map(e => ({ kind: 'production', ...e })),
       ...db.sales.map(e => ({ kind: 'sale', ...e })),
-      ...db.expenses.map(e => ({ kind: 'expense', ...e }))
+      ...db.expenses.map(e => ({ kind: 'expense', ...e })),
+      ...db.orders.map(e => ({ kind: 'order', ...e }))
     ].sort((a, b) => (b.createdAt - a.createdAt) || b.date.localeCompare(a.date)).slice(0, 30);
     return send(res, 200, {
       ok: true,
@@ -816,6 +976,7 @@ async function api(req, res, url) {
       month: Object.assign({ month }, monthFigures(month)),
       finished,
       packs,
+      orders: ordersInfo,
       recent,
       raw: rawStockList()
     });

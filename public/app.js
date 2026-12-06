@@ -35,11 +35,14 @@ const ICONS = {
   plus: '<path d="M12 5v14"/><path d="M5 12h14"/>',
   drop: '<path d="M12 3s6.2 6.8 6.2 11a6.2 6.2 0 1 1-12.4 0C5.8 9.8 12 3 12 3z"/>',
   download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
+  clipboard: '<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6"/><path d="M9 16h4"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  cash: '<rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2"/><path d="M6 12h.01"/><path d="M18 12h.01"/>',
   calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4"/><path d="M8 2v4"/><path d="M3 10h18"/>'
 };
 const icon = (name, size = 22) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
-let state = { user: null, sizes: null, tab: 'home', buyMonth: monthStr(), prodMonth: monthStr(), saleMonth: monthStr(), expMonth: monthStr(), reportMonth: monthStr() };
+let state = { user: null, sizes: null, tab: 'home', buyMonth: monthStr(), prodMonth: monthStr(), saleMonth: monthStr(), expMonth: monthStr(), reportMonth: monthStr(), orderFilter: 'all', custQuery: '' };
 const sizeLabel = k => (state.sizes && state.sizes[k] ? state.sizes[k].label : k);
 const sizePrice = k => (state.sizes && state.sizes[k] ? state.sizes[k].price : 0);
 
@@ -194,6 +197,7 @@ const TABS = [
   { key: 'buy', label: 'কেনা', icon: 'basket' },
   { key: 'prod', label: 'প্রোডাকশন', icon: 'package' },
   { key: 'sale', label: 'বিক্রি', icon: 'cart' },
+  { key: 'order', label: 'অর্ডার', icon: 'clipboard' },
   { key: 'more', label: 'আরও', icon: 'menu' }
 ];
 function shell(content) {
@@ -213,7 +217,7 @@ function shell(content) {
   });
 }
 function refresh() {
-  ({ home: renderHome, buy: renderBuy, prod: renderProd, sale: renderSale, more: renderMore })[state.tab]();
+  ({ home: renderHome, buy: renderBuy, prod: renderProd, sale: renderSale, order: renderOrder, more: renderMore })[state.tab]();
 }
 function mainScreen() { state.tab = 'home'; refresh(); }
 function handleDataError(e) {
@@ -229,17 +233,23 @@ function recentDesc(e) {
     return { title: `প্রোডাকশন: ${parts.join(' • ') || '—'}`, sub: `উপকরণ খরচ ${money(e.materialCost)} • ${dateLabel(e.date)}`, amount: money(e.materialCost) };
   }
   if (e.kind === 'sale') return { title: `বিক্রি: ${sizeLabel(e.size)} ${bn(e.qty)} পিস`, sub: `${e.payment === 'due' ? 'বাকি' : 'নগদ'}${e.buyer ? ' • ' + esc(e.buyer) : ''} • ${dateLabel(e.date)}`, amount: money(e.total) };
+  if (e.kind === 'order') {
+    const due = Math.max(0, (Number(e.total) || 0) - (Number(e.paid) || 0));
+    return { title: `অর্ডার: ${esc(e.name)}`, sub: `${orderItemsText(e)} • ${due > 0 ? 'বাকি ' + money(due) : 'নগদ'} • ${dateLabel(e.date)}`, amount: money(e.total) };
+  }
   return { title: `খরচ: ${esc(e.category)}`, sub: `${esc(e.description) || '—'} • ${dateLabel(e.date)}`, amount: money(e.amount) };
 }
+const orderItemsText = o => (o.items || []).map(it => `${sizeLabel(it.size)} ×${bn(it.qty)}`).join(' • ');
 function openEntryForm(e) {
   if (e.kind === 'purchase') purchaseForm(e);
   else if (e.kind === 'production') productionForm(e);
   else if (e.kind === 'sale') saleForm(e);
+  else if (e.kind === 'order') orderForm(e);
   else expenseForm(e);
 }
 async function deleteEntry(kind, entryId) {
   if (!confirm('এই এন্ট্রিটা মুছে ফেলবেন?')) return;
-  const coll = { purchase: 'purchases', production: 'productions', sale: 'sales', expense: 'expenses' }[kind];
+  const coll = { purchase: 'purchases', production: 'productions', sale: 'sales', expense: 'expenses', order: 'orders' }[kind];
   try { await api(`/api/${coll}/${entryId}`, { method: 'DELETE' }); toast('মুছে ফেলা হয়েছে'); refresh(); }
   catch (err) { toast(err.message, false); }
 }
@@ -310,9 +320,17 @@ async function renderHome() {
       <div class="kv"><span>অন্যান্য খরচ</span><b>${money(m.expenseTotal)}</b></div>
     </div>
 
+    <div class="card tap" id="orders-card">
+      <div class="card-head"><h3>কাস্টমার অর্ডার</h3><span class="muted">সব অর্ডার ›</span></div>
+      <div class="kv"><span>আজকের অর্ডার</span><b>${bn(d.orders.todayCount)}টি • ${money(d.orders.todayTotal)}</b></div>
+      <div class="kv"><span>মোট বাকি (অর্ডারে)</span><b>${money(d.orders.totalDue)}</b></div>
+      <div class="kv"><span>ডেলিভারি বাকি</span><b>${bn(d.orders.pendingCount)}টি</b></div>
+    </div>
+
     <div class="sec-label">প্যাক অনুযায়ী হিসাব</div>
     ${SIZE_KEYS.map(packCard).join('')}
   </div>`);
+  $('#orders-card').onclick = () => { state.tab = 'order'; refresh(); };
   $('#today-card').onclick = () => dailyOverlay(todayStr());
   $('#month-card').onclick = () => reportOverlay(monthStr());
   $('#add-buy').onclick = () => purchaseForm();
@@ -427,6 +445,98 @@ async function renderSale() {
   wireEntryList([...sEntries, ...eEntries]);
 }
 
+// ---- অর্ডার: customer order book + customer list ----
+async function renderOrder() {
+  showLoad();
+  let list, custs;
+  try {
+    [list, custs] = await Promise.all([api('/api/orders'), api('/api/customers')]);
+  } catch (e) { handleDataError(e); return; }
+  const orders = list.entries;
+  const totalDue = orders.reduce((s, o) => s + o.due, 0);
+  const pending = orders.filter(o => o.status !== 'delivered').length;
+  const f = state.orderFilter;
+  const shown = orders.filter(o => f === 'due' ? o.due > 0 : f === 'pending' ? o.status !== 'delivered' : true);
+  const orderRow = o => `
+    <div class="list-row" style="align-items:flex-start">
+      <div class="entry-main">
+        <div class="lr-title">${esc(o.name)} <span class="muted" style="font-weight:400">${esc(o.phone)}</span></div>
+        <div class="lr-sub">${orderItemsText(o)} • মোট ${money(o.total)} • ${dateLabel(o.date)}</div>
+        <div class="lr-sub">${o.due > 0 ? `<span class="neg"><b>বাকি ${money(o.due)}</b></span>${o.paid > 0 ? ` • দেওয়া হয়েছে ${money(o.paid)}` : ''}` : '<span class="pos">পুরো টাকা পাওয়া গেছে</span>'} • ${o.status === 'delivered' ? 'ডেলিভারি হয়েছে ✓' : 'ডেলিভারি বাকি'}</div>
+        <div class="mini-actions">
+          ${o.due > 0 ? `<button class="btn ghost xs" data-pay="${o.id}">${icon('cash', 15)} টাকা নিন</button>` : ''}
+          ${o.status !== 'delivered' ? `<button class="btn ghost xs" data-deliver="${o.id}">${icon('check', 15)} ডেলিভারি হয়েছে</button>` : ''}
+        </div>
+      </div>
+      <div class="entry-actions">
+        <button class="icon-btn" data-oedit="${o.id}" title="বদলান">${icon('pencil', 17)}</button>
+        <button class="icon-btn danger" data-odel="${o.id}" title="মুছুন">${icon('trash', 17)}</button>
+      </div>
+    </div>`;
+  const q = state.custQuery.trim();
+  const qDigits = q.replace(/\D/g, '');
+  const custShown = custs.customers.filter(c => !q || c.name.includes(q) || (qDigits && c.phone.replace(/\D/g, '').includes(qDigits)) || c.phone.includes(q));
+  shell(`
+  <div class="pad barewrap">
+    <div class="page-title">অর্ডার</div>
+    <div class="page-sub">কাস্টমারের অর্ডার, বাকি আর ডেলিভারির খাতা</div>
+    <button class="btn" id="order-add">${icon('clipboard', 19)} নতুন অর্ডার নিন</button>
+
+    <div class="card" style="margin-top:12px">
+      <div class="kv"><span>মোট বাকি (সব অর্ডারে)</span><b>${money(totalDue)}</b></div>
+      <div class="kv"><span>মোট অর্ডার</span><b>${bn(orders.length)}টি</b></div>
+      <div class="kv"><span>ডেলিভারি বাকি</span><b>${bn(pending)}টি</b></div>
+    </div>
+
+    <div class="seg" id="order-filter">
+      <button data-f="all" class="${f === 'all' ? 'active' : ''}">সব অর্ডার</button>
+      <button data-f="due" class="${f === 'due' ? 'active' : ''}">বাকি আছে</button>
+      <button data-f="pending" class="${f === 'pending' ? 'active' : ''}">ডেলিভারি বাকি</button>
+    </div>
+    <div class="card">
+      ${shown.length ? shown.map(orderRow).join('') : '<p class="muted">এখানে কোনো অর্ডার নেই।</p>'}
+    </div>
+
+    <div class="sec-label">কাস্টমার তালিকা</div>
+    <div class="card">
+      <input id="cust-q" placeholder="নাম বা মোবাইল নম্বর দিয়ে খুঁজুন" value="${esc(state.custQuery)}">
+      <div style="margin-top:6px">
+      ${custShown.length ? custShown.map(c => `
+        <div class="list-row" style="align-items:flex-start">
+          <div class="entry-main">
+            <div class="lr-title">${esc(c.name)}</div>
+            <div class="lr-sub">${esc(c.phone)}${c.address ? ' • ' + esc(c.address) : ''}</div>
+            <div class="lr-sub">মোট অর্ডার ${bn(c.orderCount)}টি • ${money(c.totalOrdered)}${c.totalDue > 0 ? ` • <span class="neg"><b>বাকি ${money(c.totalDue)}</b></span>` : ''}</div>
+          </div>
+          <button class="btn ghost xs" data-cust-order="${esc(c.phone)}">অর্ডার নিন</button>
+        </div>`).join('') : '<p class="muted">কোনো কাস্টমার পাওয়া যায়নি।</p>'}
+      </div>
+    </div>
+  </div>`);
+  $('#order-add').onclick = () => orderForm();
+  document.querySelectorAll('#order-filter button').forEach(b => b.onclick = () => { state.orderFilter = b.dataset.f; refresh(); });
+  $('#cust-q').onchange = () => { state.custQuery = $('#cust-q').value; refresh(); };
+  const byId = {}; for (const o of orders) byId[o.id] = o;
+  document.querySelectorAll('[data-pay]').forEach(b => b.onclick = () => { const o = byId[b.dataset.pay]; if (o) orderPayModal(o); });
+  document.querySelectorAll('[data-oedit]').forEach(b => b.onclick = () => { const o = byId[b.dataset.oedit]; if (o) orderForm(o); });
+  document.querySelectorAll('[data-odel]').forEach(b => b.onclick = async () => {
+    if (!confirm('এই অর্ডারটা মুছে ফেলবেন?')) return;
+    try { await api(`/api/orders/${b.dataset.odel}`, { method: 'DELETE' }); toast('মুছে ফেলা হয়েছে'); refresh(); }
+    catch (err) { toast(err.message, false); }
+  });
+  document.querySelectorAll('[data-deliver]').forEach(b => b.onclick = async () => {
+    const o = byId[b.dataset.deliver]; if (!o) return;
+    try {
+      await api(`/api/orders/${o.id}`, { method: 'PUT', body: { date: o.date, name: o.name, phone: o.phone, address: o.address, items: o.items, paid: o.paid, status: 'delivered' } });
+      toast('ডেলিভারি হয়েছে বলে ধরা হলো'); refresh();
+    } catch (err) { toast(err.message, false); }
+  });
+  document.querySelectorAll('[data-cust-order]').forEach(b => b.onclick = () => {
+    const c = custs.customers.find(x => x.phone === b.dataset.custOrder);
+    if (c) orderForm(null, c);
+  });
+}
+
 // ---- আরও: Excel, reports, history, account ----
 async function renderMore() {
   showLoad();
@@ -440,7 +550,7 @@ async function renderMore() {
 
     <div class="card">
       <button class="btn gold mb" id="export-xlsx">${icon('download', 18)} Excel ডাউনলোড</button>
-      <p class="muted mb">সব হিসাব — কেনা, প্রোডাকশন, বিক্রি, খরচ আর স্টক — একটা Excel ফাইলে নামিয়ে নিন।</p>
+      <p class="muted mb">সব হিসাব — কেনা, প্রোডাকশন, বিক্রি, অর্ডার, খরচ আর স্টক — একটা Excel ফাইলে নামিয়ে নিন।</p>
       <button class="btn ghost mb" id="more-report">${icon('chart', 18)} মাসিক রিপোর্ট</button>
       <button class="btn ghost" id="more-daily">${icon('calendar', 18)} দৈনিক হিসাব</button>
     </div>
@@ -588,6 +698,90 @@ function expenseForm(e = null) {
       await api(e ? `/api/expenses/${e.id}` : '/api/expenses', { method: e ? 'PUT' : 'POST', body });
       closeModal(); toast('সংরক্ষণ হয়েছে'); refresh();
     } catch (err) { $('#ef-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+}
+
+// ---------------- অর্ডার ফর্ম: তিন SKU-র আলাদা লাইন ----------------
+function orderForm(e = null, cust = null) {
+  const pre = e || (cust ? { name: cust.name, phone: cust.phone, address: cust.address } : null);
+  const lineOf = k => (e ? (e.items || []).find(it => it.size === k) : null);
+  const bg = openModal(`
+    ${modalHead(e ? 'অর্ডার বদলান' : 'নতুন অর্ডার')}
+    <label>তারিখ</label><input type="date" id="of-date" value="${e ? e.date : todayStr()}">
+    <label>কাস্টমারের নাম</label><input id="of-name" placeholder="নাম" value="${pre ? esc(pre.name || '') : ''}">
+    <label>মোবাইল নম্বর</label><input id="of-phone" inputmode="tel" placeholder="01XXXXXXXXX" value="${pre ? esc(pre.phone || '') : ''}">
+    <label>ঠিকানা</label><input id="of-address" placeholder="গ্রাম/এলাকা, উপজেলা" value="${pre ? esc(pre.address || '') : ''}">
+    <div class="sec-label" style="margin-top:14px">কোন প্যাক কত পিস</div>
+    ${SIZE_KEYS.map(k => { const ln = lineOf(k); return `
+    <div class="sku-line">
+      <div class="sku-name"><b>${sizeLabel(k)}</b><span class="muted">${money(sizePrice(k))}/পিস</span></div>
+      <div class="sku-qty"><label>পিস</label><input id="of-q-${k}" type="number" min="0" step="1" inputmode="numeric" placeholder="০" value="${ln ? ln.qty : ''}"></div>
+      <div class="sku-price"><label>দাম (৳/পিস)</label><input id="of-p-${k}" type="number" min="0" step="any" inputmode="decimal" value="${ln ? ln.price : sizePrice(k)}"></div>
+      <div class="sku-total" id="of-lt-${k}">${money(ln ? ln.lineTotal : 0)}</div>
+    </div>`; }).join('')}
+    <div class="kv total"><span>সর্বমোট</span><b id="of-total">${money(e ? e.total : 0)}</b></div>
+    <label>টাকা</label>
+    <div class="seg" id="of-pay">
+      <button type="button" data-v="cash" class="${!e || e.payment === 'cash' ? 'active' : ''}">নগদ</button>
+      <button type="button" data-v="partial" class="${e && e.payment === 'partial' ? 'active' : ''}">আংশিক</button>
+      <button type="button" data-v="due" class="${e && e.payment === 'due' ? 'active' : ''}">বাকি</button>
+    </div>
+    <div id="of-paid-wrap" style="display:${e && e.payment === 'partial' ? 'block' : 'none'}">
+      <label>কত টাকা দিয়েছে (৳)</label><input id="of-paid" type="number" min="0" step="any" inputmode="decimal" value="${e ? e.paid : ''}">
+    </div>
+    <label>ডেলিভারি</label>
+    <div class="seg" id="of-status">
+      <button type="button" data-v="pending" class="${!e || e.status !== 'delivered' ? 'active' : ''}">ডেলিভারি বাকি</button>
+      <button type="button" data-v="delivered" class="${e && e.status === 'delivered' ? 'active' : ''}">ডেলিভারি হয়েছে</button>
+    </div>
+    <div id="of-err"></div>
+    <button class="btn mt" id="of-save">সংরক্ষণ করুন</button>`);
+  wireModalClose(bg);
+  const readItems = () => SIZE_KEYS.map(k => ({ size: k, qty: Number($('#of-q-' + k).value) || 0, price: Number($('#of-p-' + k).value) || 0 })).filter(it => it.qty > 0);
+  const updTotals = () => {
+    let grand = 0;
+    for (const k of SIZE_KEYS) {
+      const lt = (Number($('#of-q-' + k).value) || 0) * (Number($('#of-p-' + k).value) || 0);
+      grand += lt;
+      $('#of-lt-' + k).textContent = money(lt);
+    }
+    $('#of-total').textContent = money(grand);
+    return grand;
+  };
+  for (const k of SIZE_KEYS) { $('#of-q-' + k).oninput = updTotals; $('#of-p-' + k).oninput = updTotals; }
+  let payment = e ? e.payment : 'cash';
+  bg.querySelectorAll('#of-pay button').forEach(b => b.onclick = () => { payment = b.dataset.v; bg.querySelectorAll('#of-pay button').forEach(x => x.classList.toggle('active', x === b)); $('#of-paid-wrap').style.display = payment === 'partial' ? 'block' : 'none'; });
+  let status = e ? e.status : 'pending';
+  bg.querySelectorAll('#of-status button').forEach(b => b.onclick = () => { status = b.dataset.v; bg.querySelectorAll('#of-status button').forEach(x => x.classList.toggle('active', x === b)); });
+  $('#of-save').onclick = async () => {
+    const total = updTotals();
+    const paid = payment === 'cash' ? total : payment === 'due' ? 0 : Number($('#of-paid').value) || 0;
+    const body = { date: $('#of-date').value, name: $('#of-name').value, phone: $('#of-phone').value, address: $('#of-address').value, items: readItems(), paid, status };
+    try {
+      await api(e ? `/api/orders/${e.id}` : '/api/orders', { method: e ? 'PUT' : 'POST', body });
+      closeModal(); toast('অর্ডার সংরক্ষণ হয়েছে'); refresh();
+    } catch (err) { $('#of-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+  };
+}
+function orderPayModal(o) {
+  const bg = openModal(`
+    ${modalHead('বাকি টাকা নিন')}
+    <div class="kv"><span>কাস্টমার</span><b>${esc(o.name)}</b></div>
+    <div class="kv"><span>অর্ডারের মোট</span><b>${money(o.total)}</b></div>
+    <div class="kv"><span>আগে দিয়েছে</span><b>${money(o.paid)}</b></div>
+    <div class="kv total"><span>বাকি আছে</span><b>${money(o.due)}</b></div>
+    <label>তারিখ</label><input type="date" id="op-date" value="${todayStr()}">
+    <label>এখন কত টাকা দিলো (৳)</label><input id="op-amount" type="number" min="0" step="any" inputmode="decimal" placeholder="০">
+    <div id="op-err"></div>
+    <button class="btn mt" id="op-save">সংরক্ষণ করুন</button>`);
+  wireModalClose(bg);
+  $('#op-save').onclick = async () => {
+    try {
+      const r = await api(`/api/orders/${o.id}/payments`, { method: 'POST', body: { amount: Number($('#op-amount').value), date: $('#op-date').value } });
+      closeModal();
+      toast(r.entry.due > 0 ? `নেওয়া হয়েছে — আরও বাকি ${money(r.entry.due)}` : 'পুরো বাকি পরিশোধ হয়ে গেছে');
+      refresh();
+    } catch (err) { $('#op-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
 

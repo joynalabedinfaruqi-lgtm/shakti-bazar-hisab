@@ -108,6 +108,47 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     check('daily small sold pieces', daily.bySize.small.soldPieces, 10);
     check('daily small sold amount', daily.bySize.small.soldAmount, 200);
     check('daily small closing stock', daily.bySize.small.closingStock, 10);
+    // 8b) orders: SKU lines, নগদ/বাকি/আংশিক, later payment, delivery, customers
+    const o1 = await call('POST', '/api/orders', { date: T, name: 'করিম উদ্দিন', phone: '01711111111', address: 'উখিয়া', items: [{ size: 'jar', qty: 2 }], payment: 'cash' });
+    check('order1 total (2 × 99)', o1.entry.total, 198);
+    check('order1 paid (নগদ)', o1.entry.paid, 198);
+    check('order1 due', o1.entry.due, 0);
+    const o2 = await call('POST', '/api/orders', { date: T, name: 'রহিমা বেগম', phone: '01822222222', address: 'কুতুপালং', items: [{ size: 'small', qty: 10 }], payment: 'due' });
+    check('order2 total (10 × 20)', o2.entry.total, 200);
+    check('order2 due (বাকি)', o2.entry.due, 200);
+    // multi-SKU order: বড় কাপ ×৪ (১২০) + ছোট কাপ ×৫ (১০০) = ২২০, আংশিক ৫০ দেওয়া
+    const o3 = await call('POST', '/api/orders', { date: T, name: 'করিম উদ্দিন', phone: '01711111111', address: 'উখিয়া', items: [{ size: 'large', qty: 4 }, { size: 'small', qty: 5 }], paid: 50 });
+    check('order3 line count', o3.entry.items.length, 2);
+    check('order3 large line total', o3.entry.items.find(i => i.size === 'large').lineTotal, 120);
+    check('order3 small line total', o3.entry.items.find(i => i.size === 'small').lineTotal, 100);
+    check('order3 total', o3.entry.total, 220);
+    check('order3 due after আংশিক 50', o3.entry.due, 170);
+    check('order3 payment state', o3.entry.payment, 'partial');
+    const o3paid = await call('POST', `/api/orders/${o3.entry.id}/payments`, { amount: 170, date: T });
+    check('order3 due after later payment', o3paid.entry.due, 0);
+    check('order3 payments logged', o3paid.entry.payments.length, 1);
+    const o1d = await call('PUT', `/api/orders/${o1.entry.id}`, { date: T, name: 'করিম উদ্দিন', phone: '01711111111', address: 'উখিয়া', items: [{ size: 'jar', qty: 2, price: 99 }], paid: 198, status: 'delivered' });
+    check('order1 delivered', o1d.entry.status, 'delivered');
+    const dash2 = await call('GET', `/api/dashboard?month=${month}&today=${T}`);
+    check('dashboard today orders count', dash2.orders.todayCount, 3);
+    check('dashboard today orders total (198+200+220)', dash2.orders.todayTotal, 618);
+    check('dashboard orders total due (200 only)', dash2.orders.totalDue, 200);
+    check('dashboard orders pending delivery', dash2.orders.pendingCount, 2);
+    const custs = await call('GET', '/api/customers');
+    const karim = custs.customers.find(c => c.phone === '01711111111');
+    check('customer করিম found', !!karim, true);
+    check('customer করিম order count', karim.orderCount, 2);
+    check('customer করিম total ordered (198+220)', karim.totalOrdered, 418);
+    check('customer করিম total due', karim.totalDue, 0);
+    check('customer করিম address', karim.address, 'উখিয়া');
+    // unauthenticated orders API must refuse (fresh request, no cookie)
+    const unauth = await fetch(BASE + '/api/orders');
+    check('unauth orders status', unauth.status, 401);
+    // Excel export still builds and carries the অর্ডার sheet
+    const xlsxRes = await fetch(BASE + '/api/export.xlsx', { headers: { Cookie: cookie } });
+    const xbuf = Buffer.from(await xlsxRes.arrayBuffer());
+    check('xlsx content type', (xlsxRes.headers.get('content-type') || '').includes('spreadsheetml'), true);
+    check('xlsx is a zip (PK header)', xbuf.slice(0, 2).toString(), 'PK');
     // 9) restart → persistence
     proc.kill('SIGTERM');
     await sleep(600);
@@ -121,6 +162,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     check('after restart: finished small stock', stock.finished.small.stock, 10);
     const rep2 = await call('GET', '/api/report?month=' + month);
     check('after restart: net profit', rep2.figures.netProfit, 20);
+    const ords2 = await call('GET', '/api/orders');
+    check('after restart: orders count', ords2.entries.length, 3);
+    check('after restart: order2 due kept', ords2.entries.find(o => o.id === o2.entry.id).due, 200);
   } finally {
     proc.kill('SIGTERM');
     await sleep(300);

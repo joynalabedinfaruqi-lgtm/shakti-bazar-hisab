@@ -172,3 +172,14 @@ body{padding-bottom:calc(76px + 54px + env(safe-area-inset-bottom))}
 .list-row:last-child{border-bottom:none}
 .lr-title{font-weight:700;font-size:15px;color:var(--brand-dark)}
 .lr-sub{font-size:12.5px;color:var(--muted);margin-top:1px}
+/* orders: per-order quick actions + small buttons + SKU lines in the form */
+.mini-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.btn.xs{width:auto;padding:7px 12px;font-size:13px;min-height:36px;border-radius:10px;box-shadow:none}
+.sku-line{display:flex;gap:8px;align-items:flex-end;padding:9px 0;border-bottom:1px solid var(--border)}
+.sku-line:last-of-type{border-bottom:none}
+.sku-name{flex:1.2;min-width:0}
+.sku-name b{display:block;font-size:14.5px;color:var(--brand-dark)}
+.sku-name span{font-size:12px}
+.sku-qty{flex:.8}.sku-price{flex:1}
+.sku-qty label,.sku-price label{margin-top:0}
+.sku-total{flex:.9;text-align:right;font-weight:700;font-size:15px;color:var(--brand);padding-bottom:11px}
