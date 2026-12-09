@@ -234,6 +234,9 @@ function publicAccount(a) {
   return { id: a.id, name: a.name, identifier: a.identifier, kind: a.kind, isActive: a.isActive };
 }
 const round2 = n => Math.round((Number(n) || 0) * 100) / 100;
+// লাভের হার: profit as a percentage of the cost it was earned on
+// (লাভ ÷ খরচ × ১০০). Null when there is no cost base to divide by.
+const pct = (profit, cost) => (cost > 0 ? round2(profit / cost * 100) : null);
 const roundQty = n => Math.round((Number(n) || 0) * 1000) / 1000;
 const validDate = s => /^\d{4}-\d{2}-\d{2}$/.test(String(s || ''));
 const validMonth = s => /^\d{4}-\d{2}$/.test(String(s || ''));
@@ -329,8 +332,31 @@ function monthFigures(month) {
   return {
     salesAmount: s.amount, salesPieces: s.pieces,
     purchaseTotal, expenseTotal, cogs, grossProfit, netProfit,
+    grossProfitPct: pct(grossProfit, cogs),
+    netProfitPct: pct(netProfit, cogs + expenseTotal),
     cashBalance: round2(s.amount - purchaseTotal - expenseTotal),
     dueAmount: round2(sales.filter(x => x.payment === 'due').reduce((t, x) => t + x.total, 0))
+  };
+}
+// All-time version of the same picture (item 7: one overall net-profit
+// figure for the whole business, in taka and as a percentage of cost).
+function allTimeFigures() {
+  const fin = finishedStats();
+  let cogs = 0;
+  for (const k of SIZE_KEYS) cogs += fin[k].sold * fin[k].avgUnitCostRaw;
+  cogs = round2(cogs);
+  const salesAmount = round2(db.sales.reduce((s, x) => s + x.total, 0));
+  const salesPieces = db.sales.reduce((s, x) => s + x.qty, 0);
+  const purchaseTotal = round2(db.purchases.reduce((s, x) => s + x.amount, 0));
+  const expenseTotal = round2(db.expenses.reduce((s, x) => s + x.amount, 0));
+  const grossProfit = round2(salesAmount - cogs);
+  const netProfit = round2(grossProfit - expenseTotal);
+  return {
+    salesAmount, salesPieces, purchaseTotal, expenseTotal, cogs,
+    grossProfit, netProfit,
+    grossProfitPct: pct(grossProfit, cogs),
+    netProfitPct: pct(netProfit, cogs + expenseTotal),
+    cashBalance: round2(salesAmount - purchaseTotal - expenseTotal)
   };
 }
 
@@ -565,6 +591,10 @@ const ordersModule = {
   create(res, body) {
     const r = buildOrder(body, null);
     if (r.error) return err(res, 400, r.error);
+    const clientId = bodyClientId(body);
+    const dup = findDuplicate('orders', r.entry, clientId);
+    if (dup) return send(res, 200, { ok: true, entry: orderView(dup), duplicate: true });
+    if (clientId) r.entry.clientId = clientId;
     db.orders.push(r.entry);
     upsertCustomer(r.entry);
     saveDb();
@@ -590,6 +620,9 @@ const ordersModule = {
   pay(res, entryId, body) {
     const o = db.orders.find(x => x.id === entryId);
     if (!o) return err(res, 404, 'অর্ডার পাওয়া যায়নি।');
+    const clientId = bodyClientId(body);
+    if (clientId && Array.isArray(o.payments) && o.payments.some(p => p.clientId === clientId))
+      return send(res, 200, { ok: true, entry: orderView(o), duplicate: true });
     const amount = round2(body.amount);
     if (!(amount > 0)) return err(res, 400, 'টাকার পরিমাণ দিন।');
     const due = orderDue(o);
@@ -597,7 +630,9 @@ const ordersModule = {
     if (amount > due) return err(res, 400, `বাকি আছে মাত্র ${due} টাকা — তার বেশি নেওয়া যাবে না।`);
     o.paid = round2(o.paid + amount);
     if (!Array.isArray(o.payments)) o.payments = [];
-    o.payments.push({ amount, date: validDate(body.date) ? body.date : o.date, at: Date.now() });
+    const payment = { amount, date: validDate(body.date) ? body.date : o.date, at: Date.now() };
+    if (clientId) payment.clientId = clientId;
+    o.payments.push(payment);
     saveDb();
     return send(res, 200, { ok: true, entry: orderView(o) });
   }
@@ -615,6 +650,36 @@ function buildExpense(body, existing) {
     })
   };
 }
+// ---------- duplicate-submit guard (ডাবল এন্ট্রি প্রতিরোধ) ----------
+// One save must never create two rows. Two layers:
+//  1. The client sends a per-form `clientId` with every create; if an entry
+//     already carries that clientId, the create returns the existing entry
+//     instead of inserting a copy. This makes double-taps, button retries
+//     and network re-sends of the SAME form harmless, while a genuinely new
+//     entry always arrives with a fresh clientId and is never blocked.
+//  2. For older clients that send no clientId, an identical payload created
+//     within the last few seconds is treated as the same save.
+const DUP_WINDOW_MS = 15000;
+function entryFingerprint(collection, e) {
+  if (collection === 'purchases') return JSON.stringify([e.date, e.item, e.qty, e.unit, e.amount, e.note || '']);
+  if (collection === 'productions') return JSON.stringify([e.date, e.counts, e.usage, e.note || '']);
+  if (collection === 'sales') return JSON.stringify([e.date, e.size, e.qty, e.price, e.payment, e.buyer || '']);
+  if (collection === 'expenses') return JSON.stringify([e.date, e.category, e.description, e.amount]);
+  if (collection === 'orders') return JSON.stringify([e.date, e.name, e.phone, e.items, e.total, e.paid]);
+  return null;
+}
+function bodyClientId(body) {
+  return (body && typeof body.clientId === 'string' && body.clientId) ? body.clientId : null;
+}
+function findDuplicate(collection, entry, clientId) {
+  const list = db[collection];
+  if (clientId) return list.find(x => x.clientId === clientId) || null;
+  const fp = entryFingerprint(collection, entry);
+  if (fp == null) return null;
+  const now = Date.now();
+  return list.find(x => (now - (x.createdAt || 0)) < DUP_WINDOW_MS && entryFingerprint(collection, x) === fp) || null;
+}
+
 // Generic CRUD for one entry collection (owner-only; auth checked by caller).
 function crud(collection, build) {
   return {
@@ -631,6 +696,10 @@ function crud(collection, build) {
     create(res, body) {
       const r = build(body, null);
       if (r.error) return err(res, 400, r.error);
+      const clientId = bodyClientId(body);
+      const dup = findDuplicate(collection, r.entry, clientId);
+      if (dup) return send(res, 200, Object.assign({ ok: true, entry: dup, duplicate: true }, r.extra || {}));
+      if (clientId) r.entry.clientId = clientId;
       db[collection].push(r.entry);
       saveDb();
       return send(res, 200, Object.assign({ ok: true, entry: r.entry }, r.extra || {}));
@@ -763,17 +832,20 @@ function exportSheets(today) {
     ['মোট লাভ, কস্টিং বাদে (৳)', grossProfit],
     ['মোট অন্যান্য খরচ (৳)', expenseTotal],
     ['নিট লাভ (৳)', netProfit],
+    ['লাভের হার — কস্টিং বাদে (%)', pct(grossProfit, cogs)],
+    ['নিট লাভের হার (%)', pct(netProfit, cogs + expenseTotal)],
     ['ক্যাশ ব্যালান্স — বিক্রি − কেনা − খরচ (৳)', round2(salesAmount - purchaseTotal - expenseTotal)],
     ['বাকি পড়ে আছে (৳)', round2(db.sales.filter(x => x.payment === 'due').reduce((s, x) => s + x.total, 0))],
     ['অর্ডারে বাকি পড়ে আছে (৳)', round2(db.orders.reduce((s, o) => s + orderDue(o), 0))],
     [],
     boldRow(['প্যাক অনুযায়ী হিসাব ও বর্তমান স্টক']),
-    boldRow(['প্যাক', 'দাম (৳/পিস)', 'মোট প্রোডাকশন (পিস)', 'মোট বিক্রি (পিস)', 'বর্তমান স্টক (পিস)', 'গড় কস্টিং (৳/পিস)', 'মোট বিক্রির টাকা (৳)', 'এই প্যাকের লাভ (৳)'])
+    boldRow(['প্যাক', 'দাম (৳/পিস)', 'মোট প্রোডাকশন (পিস)', 'মোট বিক্রি (পিস)', 'বর্তমান স্টক (পিস)', 'গড় কস্টিং (৳/পিস)', 'মোট বিক্রির টাকা (৳)', 'এই প্যাকের লাভ (৳)', 'লাভের হার (%)'])
   ];
   for (const k of SIZE_KEYS) {
     const soldAmount = round2(db.sales.filter(x => x.size === k).reduce((s, x) => s + x.total, 0));
     const packCogs = round2(fin[k].sold * fin[k].avgUnitCostRaw);
-    summaryRows.push([SIZES[k].label, SIZES[k].price, fin[k].produced, fin[k].sold, fin[k].stock, fin[k].avgUnitCost, soldAmount, round2(soldAmount - packCogs)]);
+    const packProfit = round2(soldAmount - packCogs);
+    summaryRows.push([SIZES[k].label, SIZES[k].price, fin[k].produced, fin[k].sold, fin[k].stock, fin[k].avgUnitCost, soldAmount, packProfit, pct(packProfit, packCogs)]);
   }
   summaryRows.push([], boldRow(['কাঁচামাল ও প্যাকেজিং স্টক']), boldRow(['আইটেম', 'মোট কেনা', 'প্রোডাকশনে ব্যবহৃত', 'বর্তমান স্টক', 'একক', 'গড় দর (৳)', 'মোট কেনার টাকা (৳)']));
   for (const r of rawStockList()) summaryRows.push([r.item, r.purchasedQty, roundQty(r.purchasedQty - r.balance), r.balance, r.unit, r.avgRate, r.totalAmount]);
@@ -915,6 +987,34 @@ async function api(req, res, url) {
     return send(res, 200, { ok: true, raw: rawStockList(), finished });
   }
 
+  // ----- কেনা ড্যাশবোর্ড: purchase totals for one month + all time -----
+  if (p === '/api/buy-summary' && method === 'GET') {
+    const month = url.searchParams.get('month') || '';
+    if (!validMonth(month)) return err(res, 400, 'মাস ঠিকমতো দিন (YYYY-MM)।');
+    const agg = list => {
+      const byItem = {};
+      let total = 0;
+      for (const x of list) {
+        total = round2(total + (Number(x.amount) || 0));
+        const rec = byItem[x.item] || (byItem[x.item] = { item: x.item, unit: x.unit, qty: 0, amount: 0, count: 0 });
+        rec.qty = roundQty(rec.qty + (Number(x.qty) || 0));
+        rec.amount = round2(rec.amount + (Number(x.amount) || 0));
+        rec.count += 1;
+        rec.unit = x.unit;
+      }
+      return { total, items: Object.values(byItem).sort((a, b) => b.amount - a.amount) };
+    };
+    const monthAgg = agg(db.purchases.filter(x => x.date.startsWith(month)));
+    const allAgg = agg(db.purchases);
+    return send(res, 200, {
+      ok: true, month,
+      monthTotal: monthAgg.total, monthItems: monthAgg.items,
+      allTimeTotal: allAgg.total, allTimeItems: allAgg.items,
+      expenseMonthTotal: round2(db.expenses.filter(x => x.date.startsWith(month)).reduce((s, x) => s + x.amount, 0)),
+      expenseAllTimeTotal: round2(db.expenses.reduce((s, x) => s + x.amount, 0))
+    });
+  }
+
   // ----- customer book (one record per mobile number; totals from orders) -----
   if (p === '/api/customers' && method === 'GET') {
     // The book is DERIVED from the orders: any mobile number with at least
@@ -978,11 +1078,16 @@ async function api(req, res, url) {
     for (const k of SIZE_KEYS) {
       const soldAmount = round2(db.sales.filter(x => x.size === k).reduce((s, x) => s + x.total, 0));
       const cogs = round2(fin[k].sold * fin[k].avgUnitCostRaw);
+      const profit = round2(soldAmount - cogs);
       packs[k] = {
         label: SIZES[k].label, price: SIZES[k].price,
         stock: fin[k].stock, produced: fin[k].produced,
         soldPieces: fin[k].sold, soldAmount, cogs,
-        profit: round2(soldAmount - cogs), avgUnitCost: fin[k].avgUnitCost
+        profit, profitPct: pct(profit, cogs),
+        // average price actually received per piece (his real selling
+        // price to shops, from the recorded sales — not the sticker price)
+        avgSalePrice: fin[k].sold ? round2(soldAmount / fin[k].sold) : null,
+        avgUnitCost: fin[k].avgUnitCost
       };
     }
     // customer orders: today's count/total, all-time outstanding বাকি,
@@ -1007,6 +1112,7 @@ async function api(req, res, url) {
       sizes: SIZES,
       today: { date: today, salesAmount: t.amount, salesPieces: t.pieces, production: todayProduction },
       month: Object.assign({ month }, monthFigures(month)),
+      allTime: allTimeFigures(),
       finished,
       packs,
       orders: ordersInfo,
@@ -1054,7 +1160,8 @@ async function api(req, res, url) {
       const pieces = list.reduce((s, x) => s + x.qty, 0);
       const amount = round2(list.reduce((s, x) => s + x.total, 0));
       const cogs = round2(pieces * fin[k].avgUnitCostRaw);
-      bySize[k] = { label: SIZES[k].label, pieces, amount, cogs, profit: round2(amount - cogs) };
+      const profit = round2(amount - cogs);
+      bySize[k] = { label: SIZES[k].label, pieces, amount, cogs, profit, profitPct: pct(profit, cogs) };
     }
     const dayMap = {};
     for (const s of sales) {

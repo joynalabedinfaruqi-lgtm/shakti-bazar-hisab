@@ -42,7 +42,7 @@ const ICONS = {
 };
 const icon = (name, size = 22) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
-let state = { user: null, sizes: null, tab: 'home', buyMonth: monthStr(), prodMonth: monthStr(), saleMonth: monthStr(), expMonth: monthStr(), reportMonth: monthStr(), orderFilter: 'all', custQuery: '', saleView: 'sales' };
+let state = { user: null, sizes: null, tab: 'home', buyMonth: monthStr(), prodMonth: monthStr(), saleMonth: monthStr(), expMonth: monthStr(), reportMonth: monthStr(), orderFilter: 'all', custQuery: '', buyView: 'buy' };
 const sizeLabel = k => (state.sizes && state.sizes[k] ? state.sizes[k].label : k);
 const sizePrice = k => (state.sizes && state.sizes[k] ? state.sizes[k].price : 0);
 
@@ -226,6 +226,20 @@ function handleDataError(e) {
   toast(e.message, false);
 }
 function profitHtml(n) { return `<span class="${n < 0 ? 'neg' : 'pos'}">${money(n)}</span>`; }
+const pctFmt = v => v == null ? '—' : bn(v) + '%';
+// One id per opened form: every create from that form carries it, so a
+// double-tap or retry of the same save is recognised server-side and can
+// never insert the entry twice. A fresh form gets a fresh id.
+const newClientId = () => (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : 'cid-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+// Lock a submit button while its save is in flight. Returns false when the
+// button was already locked (i.e. this tap is a repeat — ignore it).
+function lockBtn(btn) {
+  if (!btn) return true;
+  if (btn.disabled) return false;
+  btn.disabled = true;
+  return true;
+}
+function unlockBtn(btn) { if (btn) btn.disabled = false; }
 function recentDesc(e) {
   if (e.kind === 'purchase') return { title: `কেনা: ${esc(e.item)}`, sub: `${qfmt(e.qty)} ${esc(e.unit)} • ${dateLabel(e.date)}`, amount: money(e.amount) };
   if (e.kind === 'production') {
@@ -247,8 +261,26 @@ function openEntryForm(e) {
   else if (e.kind === 'order') orderForm(e);
   else expenseForm(e);
 }
-async function deleteEntry(kind, entryId) {
-  if (!confirm('এই এন্ট্রিটা মুছে ফেলবেন?')) return;
+// Delete always asks first, in an in-app sheet: one stray tap on the trash
+// icon can never remove an entry — a second, deliberate tap on the red
+// button is required. Resolves true only when he confirms.
+function confirmDeleteModal(what) {
+  return new Promise(resolve => {
+    const bg = openModal(`
+      ${modalHead('মুছে ফেলবেন?')}
+      <p><b>${esc(what || 'এই এন্ট্রি')}</b></p>
+      <p class="muted">মুছে ফেললে এই হিসাবটা চিরতরে চলে যাবে।</p>
+      <button class="btn danger mt" id="cd-yes">হ্যাঁ, মুছে ফেলুন</button>
+      <button class="btn ghost mt" id="cd-no">না, থাক</button>`);
+    const done = v => { closeModal(); resolve(v); };
+    bg.querySelector('.modal-close').onclick = () => done(false);
+    bg.querySelector('#cd-yes').onclick = () => done(true);
+    bg.querySelector('#cd-no').onclick = () => done(false);
+    bg.addEventListener('click', ev => { if (ev.target === bg) resolve(false); });
+  });
+}
+async function deleteEntry(kind, entryId, label) {
+  if (!await confirmDeleteModal(label)) return;
   const coll = { purchase: 'purchases', production: 'productions', sale: 'sales', expense: 'expenses', order: 'orders' }[kind];
   try { await api(`/api/${coll}/${entryId}`, { method: 'DELETE' }); toast('মুছে ফেলা হয়েছে'); refresh(); }
   catch (err) { toast(err.message, false); }
@@ -269,7 +301,11 @@ function wireEntryList(entries) {
   const byId = {};
   for (const e of entries) byId[e.kind + ':' + e.id] = e;
   document.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => { const e = byId[b.dataset.edit]; if (e) openEntryForm(e); });
-  document.querySelectorAll('[data-del]').forEach(b => b.onclick = () => { const [kind, entryId] = b.dataset.del.split(':'); deleteEntry(kind, entryId); });
+  document.querySelectorAll('[data-del]').forEach(b => b.onclick = () => {
+    const [kind, entryId] = b.dataset.del.split(':');
+    const e = byId[b.dataset.del];
+    deleteEntry(kind, entryId, e ? recentDesc(e).title : '');
+  });
 }
 
 // ---- হোম: slim summary only (today, month profit, three packs) ----
@@ -289,8 +325,9 @@ async function renderHome() {
         <div><b>${bn(p.produced)}</b><span>মোট প্রোডাকশন (পিস)</span></div>
         <div><b>${bn(p.soldPieces)} পিস</b><span>মোট বিক্রি (${money(p.soldAmount)})</span></div>
         <div><b>${profitHtml(p.profit)}</b><span>এই প্যাকের লাভ</span></div>
+        <div><b>${pctFmt(p.profitPct)}</b><span>লাভের হার (কস্টিংয়ের উপর)</span></div>
       </div>
-      <p class="muted pack-note">গড় কস্টিং: ${money(p.avgUnitCost)}/পিস</p>
+      <p class="muted pack-note">গড় কস্টিং: ${money(p.avgUnitCost)}/পিস${p.avgSalePrice != null ? ` • গড় বিক্রির দাম: ${money(p.avgSalePrice)}/পিস` : ''}</p>
     </div>`;
   };
   shell(`
@@ -318,6 +355,16 @@ async function renderHome() {
       <div class="kv"><span>মোট বিক্রি</span><b>${money(m.salesAmount)}</b></div>
       <div class="kv"><span>বিক্রিত প্যাকের কস্টিং</span><b>${money(m.cogs)}</b></div>
       <div class="kv"><span>অন্যান্য খরচ</span><b>${money(m.expenseTotal)}</b></div>
+      <div class="kv"><span>নিট লাভের হার</span><b>${pctFmt(m.netProfitPct)}</b></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head"><h3>সব মিলিয়ে নিট লাভ (সব সময়)</h3></div>
+      <div class="month-big">${profitHtml(d.allTime.netProfit)}</div>
+      <div class="kv"><span>মোট বিক্রি</span><b>${money(d.allTime.salesAmount)}</b></div>
+      <div class="kv"><span>বিক্রিত প্যাকের কস্টিং</span><b>${money(d.allTime.cogs)}</b></div>
+      <div class="kv"><span>অন্যান্য খরচ</span><b>${money(d.allTime.expenseTotal)}</b></div>
+      <div class="kv"><span>নিট লাভের হার</span><b>${pctFmt(d.allTime.netProfitPct)}</b></div>
     </div>
 
     <div class="card tap" id="orders-card">
@@ -339,19 +386,47 @@ async function renderHome() {
   $('#add-exp').onclick = () => expenseForm();
 }
 
-// ---- কেনা: raw-material purchases + material stock ----
+// ---- কেনা: purchase dashboard + purchases + অন্যান্য খরচ + material stock ----
+// All costs live here now: raw-material purchases AND other expenses (the
+// expenses section moved out of the বিক্রি tab — কেনা মালও খরচ, অন্যান্য
+// খরচও খরচ, so the whole cost picture sits in one tab under one dashboard).
 async function renderBuy() {
   showLoad();
-  let stock, list;
+  let stock, list, exps, sum;
   try {
-    [stock, list] = await Promise.all([api('/api/stock'), api(`/api/purchases?month=${state.buyMonth}`)]);
+    [stock, list, exps, sum] = await Promise.all([
+      api('/api/stock'),
+      api(`/api/purchases?month=${state.buyMonth}`),
+      api(`/api/expenses?month=${state.expMonth}`),
+      api(`/api/buy-summary?month=${state.buyMonth}`)
+    ]);
   } catch (e) { handleDataError(e); return; }
   const entries = list.entries.map(e => ({ kind: 'purchase', ...e }));
+  const eEntries = exps.entries.map(e => ({ kind: 'expense', ...e }));
   const total = entries.reduce((s, e) => s + e.amount, 0);
+  const eTotal = eEntries.reduce((s, e) => s + e.amount, 0);
+  const v = state.buyView;
   shell(`
   <div class="pad barewrap">
     <div class="page-title">কেনা</div>
-    <div class="page-sub">কাঁচামাল ও প্যাকেজিং কেনা আর হাতে থাকা স্টক</div>
+    <div class="page-sub">মাল কেনা আর অন্যান্য খরচ — সব খরচ এক জায়গায়</div>
+
+    <div class="card">
+      <div class="card-head"><h3>কেনার ড্যাশবোর্ড</h3></div>
+      <div class="kv total"><span>${monthLabel(state.buyMonth)} — মোট কেনা</span><b>${money(sum.monthTotal)}</b></div>
+      <div class="kv"><span>সব সময়ের মোট কেনা</span><b>${money(sum.allTimeTotal)}</b></div>
+      <div class="kv"><span>${monthLabel(state.buyMonth)} — অন্যান্য খরচ</span><b>${money(sum.expenseMonthTotal)}</b></div>
+      <div class="kv"><span>সব সময়ের অন্যান্য খরচ</span><b>${money(sum.expenseAllTimeTotal)}</b></div>
+      <div class="kv total"><span>এই মাসের মোট খরচ (কেনা + অন্যান্য)</span><b>${money(Math.round((sum.monthTotal + sum.expenseMonthTotal) * 100) / 100)}</b></div>
+      ${sum.monthItems.length ? `<div class="sec-label">এই মাসে আইটেম অনুযায়ী কেনা</div>
+      ${sum.monthItems.map(it => `<div class="kv"><span>${esc(it.item)}</span><b>${qfmt(it.qty)} ${esc(it.unit)}</b><span>${money(it.amount)}</span></div>`).join('')}` : ''}
+    </div>
+
+    <div class="seg" id="buy-seg">
+      <button data-v="buy" class="${v === 'buy' ? 'active' : ''}">কেনা</button>
+      <button data-v="expenses" class="${v === 'expenses' ? 'active' : ''}">অন্যান্য খরচ</button>
+    </div>
+    ${v === 'buy' ? `
     <button class="btn" id="buy-add">${icon('basket', 19)} মাল কেনা যোগ করুন</button>
 
     <div class="sec-label">কাঁচামাল ও প্যাকেজিং স্টক</div>
@@ -364,11 +439,25 @@ async function renderBuy() {
       <label>মাস</label><input type="month" id="buy-month" value="${state.buyMonth}">
       <div class="kv total"><span>${monthLabel(state.buyMonth)} — মোট কেনা</span><b>${money(total)}</b></div>
       ${entryListHtml(entries)}
-    </div>
+    </div>` : `
+    <button class="btn" id="exp-add">${icon('wallet', 19)} খরচ যোগ করুন</button>
+    <div class="sec-label">অন্যান্য খরচের তালিকা</div>
+    <div class="card">
+      <label>মাস</label><input type="month" id="exp-month" value="${state.expMonth}">
+      <div class="kv total"><span>${monthLabel(state.expMonth)} — মোট খরচ</span><b>${money(eTotal)}</b></div>
+      ${entryListHtml(eEntries)}
+    </div>`}
   </div>`);
-  $('#buy-add').onclick = () => purchaseForm();
-  $('#buy-month').onchange = () => { state.buyMonth = $('#buy-month').value || monthStr(); refresh(); };
-  wireEntryList(entries);
+  document.querySelectorAll('#buy-seg button').forEach(b => b.onclick = () => { state.buyView = b.dataset.v; refresh(); });
+  if (v === 'buy') {
+    $('#buy-add').onclick = () => purchaseForm();
+    $('#buy-month').onchange = () => { state.buyMonth = $('#buy-month').value || monthStr(); refresh(); };
+    wireEntryList(entries);
+  } else {
+    $('#exp-add').onclick = () => expenseForm();
+    $('#exp-month').onchange = () => { state.expMonth = $('#exp-month').value || monthStr(); refresh(); };
+    wireEntryList(eEntries);
+  }
 }
 
 // ---- প্রোডাকশন: production entries + finished-pack stock ----
@@ -405,53 +494,31 @@ async function renderProd() {
   wireEntryList(entries);
 }
 
-// ---- বিক্রি: sales + other expenses ----
+// ---- বিক্রি: sales only (অন্যান্য খরচ এখন কেনা ট্যাবে) ----
 async function renderSale() {
   showLoad();
-  let sales, exps;
+  let sales;
   try {
-    [sales, exps] = await Promise.all([api(`/api/sales?month=${state.saleMonth}`), api(`/api/expenses?month=${state.expMonth}`)]);
+    sales = await api(`/api/sales?month=${state.saleMonth}`);
   } catch (e) { handleDataError(e); return; }
   const sEntries = sales.entries.map(e => ({ kind: 'sale', ...e }));
-  const eEntries = exps.entries.map(e => ({ kind: 'expense', ...e }));
   const sTotal = sEntries.reduce((s, e) => s + e.total, 0);
   const sPieces = sEntries.reduce((s, e) => s + e.qty, 0);
-  const eTotal = eEntries.reduce((s, e) => s + e.amount, 0);
-  const v = state.saleView;
   shell(`
   <div class="pad barewrap">
-    <div class="page-title">বিক্রি ও খরচ</div>
-    <div class="page-sub">বিক্রি আর অন্যান্য খরচ — দুটো আলাদা অপশন</div>
-    <div class="seg" id="sale-seg">
-      <button data-v="sales" class="${v === 'sales' ? 'active' : ''}">বিক্রি</button>
-      <button data-v="expenses" class="${v === 'expenses' ? 'active' : ''}">অন্যান্য খরচ</button>
-    </div>
-    ${v === 'sales' ? `
+    <div class="page-title">বিক্রি</div>
+    <div class="page-sub">শুধু বিক্রির হিসাব (অন্যান্য খরচ এখন কেনা ট্যাবে)</div>
     <button class="btn" id="sale-add">${icon('cart', 19)} বিক্রি যোগ করুন</button>
     <div class="sec-label">বিক্রির তালিকা</div>
     <div class="card">
       <label>মাস</label><input type="month" id="sale-month" value="${state.saleMonth}">
       <div class="kv total"><span>${monthLabel(state.saleMonth)} — মোট বিক্রি</span><b>${bn(sPieces)} পিস • ${money(sTotal)}</b></div>
       ${entryListHtml(sEntries)}
-    </div>` : `
-    <button class="btn" id="exp-add">${icon('wallet', 19)} খরচ যোগ করুন</button>
-    <div class="sec-label">অন্যান্য খরচের তালিকা</div>
-    <div class="card">
-      <label>মাস</label><input type="month" id="exp-month" value="${state.expMonth}">
-      <div class="kv total"><span>${monthLabel(state.expMonth)} — মোট খরচ</span><b>${money(eTotal)}</b></div>
-      ${entryListHtml(eEntries)}
-    </div>`}
+    </div>
   </div>`);
-  document.querySelectorAll('#sale-seg button').forEach(b => b.onclick = () => { state.saleView = b.dataset.v; refresh(); });
-  if (v === 'sales') {
-    $('#sale-add').onclick = () => saleForm();
-    $('#sale-month').onchange = () => { state.saleMonth = $('#sale-month').value || monthStr(); refresh(); };
-    wireEntryList(sEntries);
-  } else {
-    $('#exp-add').onclick = () => expenseForm();
-    $('#exp-month').onchange = () => { state.expMonth = $('#exp-month').value || monthStr(); refresh(); };
-    wireEntryList(eEntries);
-  }
+  $('#sale-add').onclick = () => saleForm();
+  $('#sale-month').onchange = () => { state.saleMonth = $('#sale-month').value || monthStr(); refresh(); };
+  wireEntryList(sEntries);
 }
 
 // ---- অর্ডার: customer order book + customer list ----
@@ -531,17 +598,19 @@ async function renderOrder() {
   document.querySelectorAll('[data-baki]').forEach(b => b.onclick = () => { const o = byId[b.dataset.baki]; if (o) orderMoneyModal(o, 'due'); });
   document.querySelectorAll('[data-oedit]').forEach(b => b.onclick = () => { const o = byId[b.dataset.oedit]; if (o) orderForm(o); });
   document.querySelectorAll('[data-odel]').forEach(b => b.onclick = async () => {
-    if (!confirm('এই অর্ডারটা মুছে ফেলবেন?')) return;
+    const o = byId[b.dataset.odel];
+    if (!await confirmDeleteModal(o ? `অর্ডার: ${o.name}` : 'এই অর্ডারটা')) return;
     try { await api(`/api/orders/${b.dataset.odel}`, { method: 'DELETE' }); toast('মুছে ফেলা হয়েছে'); refresh(); }
     catch (err) { toast(err.message, false); }
   });
   document.querySelectorAll('[data-deliver]').forEach(b => b.onclick = async () => {
     const o = byId[b.dataset.deliver]; if (!o) return;
+    if (!lockBtn(b)) return;
     const next = o.status === 'delivered' ? 'pending' : 'delivered';
     try {
       await api(`/api/orders/${o.id}`, { method: 'PUT', body: { date: o.date, name: o.name, phone: o.phone, address: o.address, items: o.items, paid: o.paid, status: next } });
       toast(next === 'delivered' ? 'ডেলিভারি হয়েছে বলে ধরা হলো' : 'ডেলিভারি বাকি রাখা হলো'); refresh();
-    } catch (err) { toast(err.message, false); }
+    } catch (err) { unlockBtn(b); toast(err.message, false); }
   });
   document.querySelectorAll('[data-cust-order]').forEach(b => b.onclick = () => {
     const c = custs.customers.find(x => x.phone === b.dataset.custOrder);
@@ -616,12 +685,16 @@ async function purchaseForm(e = null) {
     <div id="pf-err"></div>
     <button class="btn mt" id="pf-save">সংরক্ষণ করুন</button>`);
   wireModalClose(bg);
+  const clientId = newClientId();
   $('#pf-save').onclick = async () => {
+    const btn = $('#pf-save');
+    if (!lockBtn(btn)) return;
     const body = { date: $('#pf-date').value, item: $('#pf-item').value, qty: Number($('#pf-qty').value), unit: $('#pf-unit').value, amount: Number($('#pf-amount').value), note: $('#pf-note').value };
+    if (!e) body.clientId = clientId;
     try {
       await api(e ? `/api/purchases/${e.id}` : '/api/purchases', { method: e ? 'PUT' : 'POST', body });
       closeModal(); toast('সংরক্ষণ হয়েছে'); refresh();
-    } catch (err) { $('#pf-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+    } catch (err) { unlockBtn(btn); $('#pf-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
 async function productionForm(e = null) {
@@ -650,16 +723,21 @@ async function productionForm(e = null) {
   const wireDel = () => bg.querySelectorAll('.ul-del').forEach(b => b.onclick = () => b.closest('.usage-line').remove());
   wireDel();
   $('#pr-add-line').onclick = () => { $('#pr-usage').insertAdjacentHTML('beforeend', usageRow()); wireDel(); };
+  const clientId = newClientId();
   $('#pr-save').onclick = async () => {
+    const btn = $('#pr-save');
+    if (!lockBtn(btn)) return;
     const counts = {}; for (const k of SIZE_KEYS) counts[k] = Number($('#pr-c-' + k).value) || 0;
     const usage = [...bg.querySelectorAll('.usage-line')].map(row => ({ item: row.querySelector('.ul-name').value, qty: Number(row.querySelector('.ul-amount').value) })).filter(u => u.item.trim() && u.qty > 0);
+    const body = { date: $('#pr-date').value, counts, usage, note: $('#pr-note').value };
+    if (!e) body.clientId = clientId;
     try {
-      const r = await api(e ? `/api/productions/${e.id}` : '/api/productions', { method: e ? 'PUT' : 'POST', body: { date: $('#pr-date').value, counts, usage, note: $('#pr-note').value } });
+      const r = await api(e ? `/api/productions/${e.id}` : '/api/productions', { method: e ? 'PUT' : 'POST', body });
       closeModal();
       if (r.usageWarnings && r.usageWarnings.length) toast(`সংরক্ষণ হয়েছে — তবে স্টকে কম আছে: ${r.usageWarnings.join(', ')}`, false);
       else toast('সংরক্ষণ হয়েছে');
       refresh();
-    } catch (err) { $('#pr-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+    } catch (err) { unlockBtn(btn); $('#pr-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
 function saleForm(e = null) {
@@ -683,15 +761,19 @@ function saleForm(e = null) {
   if (!e) $('#sf-size').onchange = () => { $('#sf-price').value = sizePrice($('#sf-size').value); };
   let payment = e ? e.payment : 'cash';
   bg.querySelectorAll('#sf-pay button').forEach(b => b.onclick = () => { payment = b.dataset.v; bg.querySelectorAll('#sf-pay button').forEach(x => x.classList.toggle('active', x === b)); });
+  const clientId = newClientId();
   $('#sf-save').onclick = async () => {
+    const btn = $('#sf-save');
+    if (!lockBtn(btn)) return;
     const body = { date: $('#sf-date').value, size: $('#sf-size').value, qty: Number($('#sf-qty').value), price: Number($('#sf-price').value), payment, buyer: $('#sf-buyer').value };
+    if (!e) body.clientId = clientId;
     try {
       const r = await api(e ? `/api/sales/${e.id}` : '/api/sales', { method: e ? 'PUT' : 'POST', body });
       closeModal();
       if (r.stockWarning) toast(`সংরক্ষণ হয়েছে — সাবধান: ${sizeLabel(body.size)}-এর স্টক ${bn(Math.abs(r.stockAfter))} পিস কম পড়েছে`, false);
       else toast('সংরক্ষণ হয়েছে');
       refresh();
-    } catch (err) { $('#sf-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+    } catch (err) { unlockBtn(btn); $('#sf-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
 function expenseForm(e = null) {
@@ -704,13 +786,17 @@ function expenseForm(e = null) {
     <div id="ef-err"></div>
     <button class="btn mt" id="ef-save">সংরক্ষণ করুন</button>`);
   wireModalClose(bg);
+  const clientId = newClientId();
   $('#ef-save').onclick = async () => {
     const body = { date: $('#ef-date').value, category: $('#ef-cat').value, description: $('#ef-desc').value, amount: Number($('#ef-amount').value) };
     if (!body.description.trim()) { $('#ef-err').innerHTML = '<div class="err">নোট লিখুন — কোন খাতে খরচ হয়েছে।</div>'; return; }
+    const btn = $('#ef-save');
+    if (!lockBtn(btn)) return;
+    if (!e) body.clientId = clientId;
     try {
       await api(e ? `/api/expenses/${e.id}` : '/api/expenses', { method: e ? 'PUT' : 'POST', body });
       closeModal(); toast('সংরক্ষণ হয়েছে'); refresh();
-    } catch (err) { $('#ef-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+    } catch (err) { unlockBtn(btn); $('#ef-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
 
@@ -770,14 +856,18 @@ function orderForm(e = null, cust = null) {
   updTotals();
   let status = e ? e.status : 'pending';
   bg.querySelectorAll('#of-status button').forEach(b => b.onclick = () => { status = b.dataset.v; bg.querySelectorAll('#of-status button').forEach(x => x.classList.toggle('active', x === b)); });
+  const clientId = newClientId();
   $('#of-save').onclick = async () => {
+    const btn = $('#of-save');
+    if (!lockBtn(btn)) return;
     const total = updTotals();
     const paid = Math.max(0, Math.min(total, Number(paidEl.value) || 0));
     const body = { date: $('#of-date').value, name: $('#of-name').value, phone: $('#of-phone').value, address: $('#of-address').value, items: readItems(), paid, status };
+    if (!e) body.clientId = clientId;
     try {
       await api(e ? `/api/orders/${e.id}` : '/api/orders', { method: e ? 'PUT' : 'POST', body });
       closeModal(); toast('অর্ডার সংরক্ষণ হয়েছে'); refresh();
-    } catch (err) { $('#of-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+    } catch (err) { unlockBtn(btn); $('#of-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
 // নগদ / বাকি: one sheet with the two amount boxes. Typing in either box
@@ -805,13 +895,15 @@ function orderMoneyModal(o, mode) {
   const focusEl = mode === 'due' ? dueEl : paidEl;
   setTimeout(() => { focusEl.focus(); focusEl.select(); }, 60);
   $('#om-save').onclick = async () => {
+    const btn = $('#om-save');
+    if (!lockBtn(btn)) return;
     const paid = fit(num(paidEl));
     try {
       const r = await api(`/api/orders/${o.id}`, { method: 'PUT', body: { date: o.date, name: o.name, phone: o.phone, address: o.address, items: o.items, paid, status: o.status } });
       closeModal();
       toast(r.entry.due > 0 ? `সংরক্ষণ হয়েছে — বাকি রইল ${money(r.entry.due)}` : 'সংরক্ষণ হয়েছে — পুরো টাকা পাওয়া গেছে');
       refresh();
-    } catch (err) { $('#om-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
+    } catch (err) { unlockBtn(btn); $('#om-err').innerHTML = `<div class="err">${esc(err.message)}</div>`; }
   };
 }
 
@@ -849,15 +941,17 @@ async function reportOverlay(month) {
         <div class="kv"><span>মোট বিক্রি</span><b>${money(f.salesAmount)} (${bn(f.salesPieces)} পিস)</b></div>
         <div class="kv"><span>বিক্রিত প্যাকের কস্টিং</span><b>${money(f.cogs)}</b></div>
         <div class="kv"><span>মোট লাভ (কস্টিং বাদে)</span><b>${profitHtml(f.grossProfit)}</b></div>
+        <div class="kv"><span>লাভের হার (কস্টিং বাদে)</span><b>${pctFmt(f.grossProfitPct)}</b></div>
         <div class="kv"><span>অন্যান্য খরচ</span><b>${money(f.expenseTotal)}</b></div>
         <div class="kv total"><span>নিট লাভ</span><b>${profitHtml(f.netProfit)}</b></div>
+        <div class="kv"><span>নিট লাভের হার</span><b>${pctFmt(f.netProfitPct)}</b></div>
       </div>
       <div class="sec-label">ক্যাশ হিসাব</div>
       <div class="kv"><span>মাসের মোট কেনা (ক্যাশ আউট)</span><b>${money(f.purchaseTotal)}</b></div>
       <div class="kv"><span>ক্যাশ ব্যালান্স (বিক্রি − কেনা − খরচ)</span><b>${profitHtml(f.cashBalance)}</b></div>
       ${f.dueAmount > 0 ? `<div class="kv"><span>বাকি পড়ে আছে</span><b>${money(f.dueAmount)}</b></div>` : ''}
       <div class="sec-label">সাইজ অনুযায়ী বিক্রি</div>
-      ${SIZE_KEYS.map(k => { const s = j.bySize[k]; return `<div class="kv"><span>${esc(s.label)}</span><b>${bn(s.pieces)} পিস • ${money(s.amount)}</b><span>লাভ ${profitHtml(s.profit)}</span></div>`; }).join('')}
+      ${SIZE_KEYS.map(k => { const s = j.bySize[k]; return `<div class="kv"><span>${esc(s.label)}</span><b>${bn(s.pieces)} পিস • ${money(s.amount)}</b><span>লাভ ${profitHtml(s.profit)} (${pctFmt(s.profitPct)})</span></div>`; }).join('')}
       <div class="sec-label">দৈনিক বিক্রি</div>
       ${j.daily.length ? j.daily.map(dd => `<div class="kv"><span>${dateLabel(dd.date)}</span><b>${bn(dd.pieces)} পিস • ${money(dd.amount)}</b></div>`).join('') : '<p class="muted">এই মাসে কোনো বিক্রি নেই।</p>'}
     `;
@@ -876,10 +970,12 @@ function changePasswordModal() {
     <button class="btn mt" id="cp-save">বদলে ফেলুন</button>`);
   wireModalClose(bg);
   $('#cp-save').onclick = async () => {
+    const btn = $('#cp-save');
+    if (!lockBtn(btn)) return;
     try {
       await api('/api/auth/change-password', { method: 'POST', body: { currentPassword: $('#cp-cur').value, newPassword: $('#cp-new').value } });
       closeModal(); toast('পাসওয়ার্ড বদলানো হয়েছে');
-    } catch (e) { $('#cp-err').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+    } catch (e) { unlockBtn(btn); $('#cp-err').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
   };
 }
 

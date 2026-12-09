@@ -149,6 +149,61 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     const xbuf = Buffer.from(await xlsxRes.arrayBuffer());
     check('xlsx content type', (xlsxRes.headers.get('content-type') || '').includes('spreadsheetml'), true);
     check('xlsx is a zip (PK header)', xbuf.slice(0, 2).toString(), 'PK');
+    // 8c) batch update 2026-12-09: buy dashboard, profit %, duplicate guard
+    const bs = await call('GET', '/api/buy-summary?month=' + month);
+    check('buy-summary month total (1500+200)', bs.monthTotal, 1700);
+    check('buy-summary all-time total', bs.allTimeTotal, 1700);
+    check('buy-summary মধু month amount', bs.monthItems.find(i => i.item === 'মধু').amount, 1500);
+    check('buy-summary মধু month qty', bs.monthItems.find(i => i.item === 'মধু').qty, 5);
+    check('buy-summary expense month total', bs.expenseMonthTotal, 10);
+    check('buy-summary expense all-time total', bs.expenseAllTimeTotal, 10);
+    const dash3 = await call('GET', `/api/dashboard?month=${month}&today=${T}`);
+    check('pack small profit % (30/170)', dash3.packs.small.profitPct, 17.65);
+    check('pack small avg sale price (actual recorded)', dash3.packs.small.avgSalePrice, 20);
+    check('month gross profit % (30/170)', dash3.month.grossProfitPct, 17.65);
+    check('month NET profit % (20/180)', dash3.month.netProfitPct, 11.11);
+    check('all-time net profit', dash3.allTime.netProfit, 20);
+    check('all-time NET profit % (20/180)', dash3.allTime.netProfitPct, 11.11);
+    const rep3 = await call('GET', '/api/report?month=' + month);
+    check('report bySize small profit %', rep3.bySize.small.profitPct, 17.65);
+    check('report figures NET profit %', rep3.figures.netProfitPct, 11.11);
+    // duplicate guard, layer 1: same clientId posted twice → one row
+    const dupBody = { date: T, item: 'ডুপ টেস্ট', qty: 1, unit: 'পিস', amount: 50, clientId: 'dup-cid-1' };
+    const dp1 = await call('POST', '/api/purchases', dupBody);
+    const dp2 = await call('POST', '/api/purchases', dupBody);
+    check('dup clientId flagged', dp2.duplicate, true);
+    check('dup clientId same entry id', dp2.entry.id, dp1.entry.id);
+    let plist = await call('GET', '/api/purchases');
+    check('dup clientId rows in list', plist.entries.filter(x => x.item === 'ডুপ টেস্ট').length, 1);
+    // a genuinely new entry (fresh clientId, same figures) is NOT blocked
+    const dp3 = await call('POST', '/api/purchases', { ...dupBody, clientId: 'dup-cid-2' });
+    check('fresh clientId not flagged', !!dp3.duplicate, false);
+    plist = await call('GET', '/api/purchases');
+    check('fresh clientId rows in list', plist.entries.filter(x => x.item === 'ডুপ টেস্ট').length, 2);
+    await call('DELETE', '/api/purchases/' + dp1.entry.id);
+    await call('DELETE', '/api/purchases/' + dp3.entry.id);
+    // duplicate guard, layer 2: no clientId, identical payload twice in a row
+    const dupExp = { date: T, category: 'অন্যান্য', description: 'ডুপ খরচ টেস্ট', amount: 33 };
+    const de1 = await call('POST', '/api/expenses', dupExp);
+    const de2 = await call('POST', '/api/expenses', dupExp);
+    check('dup payload flagged', de2.duplicate, true);
+    const elist = await call('GET', '/api/expenses');
+    check('dup payload rows in list', elist.entries.filter(x => x.description === 'ডুপ খরচ টেস্ট').length, 1);
+    await call('DELETE', '/api/expenses/' + de1.entry.id);
+    // duplicate guard on orders + order payments
+    const dupOrd = { date: T, name: 'ডুপ টেস্ট', phone: '01933333333', address: '', items: [{ size: 'small', qty: 1 }], payment: 'due', clientId: 'ord-cid-1' };
+    const do1 = await call('POST', '/api/orders', dupOrd);
+    const do2 = await call('POST', '/api/orders', dupOrd);
+    check('dup order flagged', do2.duplicate, true);
+    const payBody = { amount: 10, date: T, clientId: 'pay-cid-1' };
+    const pay1 = await call('POST', `/api/orders/${do1.entry.id}/payments`, payBody);
+    check('order payment applied (due 20−10)', pay1.entry.due, 10);
+    const pay2 = await call('POST', `/api/orders/${do1.entry.id}/payments`, payBody);
+    check('dup payment flagged', pay2.duplicate, true);
+    check('dup payment not applied twice', pay2.entry.due, 10);
+    await call('DELETE', '/api/orders/' + do1.entry.id);
+    const ordsClean = await call('GET', '/api/orders');
+    check('orders back to 3 after dup cleanup', ordsClean.entries.length, 3);
     // 9) restart → persistence
     proc.kill('SIGTERM');
     await sleep(600);
